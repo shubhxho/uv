@@ -22,6 +22,9 @@ pub enum HashStrategy {
     None,
     /// Hashes should be generated (specifically, a SHA-256 hash), but not validated.
     Generate(HashGeneration),
+    /// Known hashes should be validated, while hashes should still be generated for all other
+    /// distributions.
+    GenerateAndVerify(HashGeneration, Arc<FxHashMap<VersionId, Vec<HashDigest>>>),
     /// Hashes should be validated, if present, but ignored if absent.
     ///
     /// If necessary, hashes should be generated to ensure that the archive is valid.
@@ -38,6 +41,14 @@ impl HashStrategy {
         match self {
             Self::None => HashPolicy::None,
             Self::Generate(mode) => HashPolicy::Generate(*mode),
+            Self::GenerateAndVerify(mode, hashes) => {
+                let id = distribution.version_id();
+                if let Some(hashes) = hashes.get(&id) {
+                    hash_policy(&id, hashes.as_slice())
+                } else {
+                    HashPolicy::Generate(*mode)
+                }
+            }
             Self::Verify(hashes) => {
                 let id = distribution.version_id();
                 if let Some(hashes) = hashes.get(&id) {
@@ -59,6 +70,13 @@ impl HashStrategy {
         match self {
             Self::None => HashPolicy::None,
             Self::Generate(mode) => HashPolicy::Generate(*mode),
+            Self::GenerateAndVerify(mode, hashes) => {
+                if let Some(hashes) = hashes.get(&id) {
+                    HashPolicy::Any(hashes.as_slice())
+                } else {
+                    HashPolicy::Generate(*mode)
+                }
+            }
             Self::Verify(hashes) => {
                 if let Some(hashes) = hashes.get(&id) {
                     HashPolicy::Any(hashes.as_slice())
@@ -80,6 +98,13 @@ impl HashStrategy {
         match self {
             Self::None => HashPolicy::None,
             Self::Generate(mode) => HashPolicy::Generate(*mode),
+            Self::GenerateAndVerify(mode, hashes) => {
+                if let Some(hashes) = hashes.get(&id) {
+                    HashPolicy::All(hashes.as_slice())
+                } else {
+                    HashPolicy::Generate(*mode)
+                }
+            }
             Self::Verify(hashes) => {
                 if let Some(hashes) = hashes.get(&id) {
                     HashPolicy::All(hashes.as_slice())
@@ -98,6 +123,7 @@ impl HashStrategy {
         match self {
             Self::None => true,
             Self::Generate(_) => true,
+            Self::GenerateAndVerify(_, _) => true,
             Self::Verify(_) => true,
             Self::Require(hashes) => {
                 hashes.contains_key(&VersionId::from_registry(name.clone(), version.clone()))
@@ -110,6 +136,7 @@ impl HashStrategy {
         match self {
             Self::None => true,
             Self::Generate(_) => true,
+            Self::GenerateAndVerify(_, _) => true,
             Self::Verify(_) => true,
             Self::Require(hashes) => hashes.contains_key(&VersionId::from_url(url)),
         }
@@ -124,6 +151,7 @@ impl HashStrategy {
         Ok(match self {
             Self::None => Self::None,
             Self::Generate(mode) => Self::Generate(mode),
+            Self::GenerateAndVerify(mode, hashes) => Self::GenerateAndVerify(mode, hashes),
             Self::Verify(existing) => {
                 if let Some(hashes) = Self::augment_hashes(existing.as_ref(), requirements)? {
                     Self::Verify(Arc::new(hashes))
@@ -511,12 +539,19 @@ pub enum HashStrategyError {
 #[cfg(test)]
 mod tests {
     use std::str::FromStr;
+    use std::sync::Arc;
+
+    use rustc_hash::FxHashMap;
     use uv_configuration::HashCheckingMode;
     use uv_distribution_filename::DistExtension;
     use uv_distribution_types::{
-        HashPolicy, Requirement, RequirementSource, UnresolvedRequirement,
+        HashGeneration, HashPolicy, Requirement, RequirementSource, UnresolvedRequirement,
+        VersionId,
     };
+    use uv_normalize::PackageName;
+    use uv_pep440::Version;
     use uv_pypi_types::HashDigest;
+    use uv_redacted::DisplaySafeUrl;
 
     use super::HashStrategy;
 
@@ -576,5 +611,51 @@ mod tests {
             };
             assert_eq!(hasher.get_url(url), HashPolicy::All(expected.as_slice()));
         }
+    }
+
+    #[test]
+    fn generate_and_verify_validates_known_hashes_and_generates_unknown_hashes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let url: DisplaySafeUrl = "https://example.com/anyio-4.0.0.tar.gz".parse()?;
+        let unknown_url: DisplaySafeUrl = "https://example.com/anyio-4.1.0.tar.gz".parse()?;
+        let name: PackageName = "anyio".parse()?;
+        let version: Version = "4.0.0".parse()?;
+        let unknown_version: Version = "4.1.0".parse()?;
+        let digest = HashDigest::from_str(
+            "sha256:cfdb2b588b9fc25ede96d8db56ed50848b0b649dca3dd1df0b11f683bb9e0b5f",
+        )?;
+        let hashes = FxHashMap::from_iter([
+            (VersionId::from_url(&url), vec![digest.clone()]),
+            (
+                VersionId::from_registry(name.clone(), version.clone()),
+                vec![digest.clone()],
+            ),
+        ]);
+        let strategy = HashStrategy::GenerateAndVerify(HashGeneration::All, Arc::new(hashes));
+
+        assert_eq!(
+            strategy.get_url(&url),
+            HashPolicy::All(std::slice::from_ref(&digest))
+        );
+        assert_eq!(
+            strategy.get_url(&unknown_url),
+            HashPolicy::Generate(HashGeneration::All)
+        );
+        assert_eq!(
+            strategy.get_package(&name, &version),
+            HashPolicy::Any(std::slice::from_ref(&digest))
+        );
+        assert_eq!(
+            strategy.get_package(&name, &unknown_version),
+            HashPolicy::Generate(HashGeneration::All)
+        );
+
+        let augmented = strategy.augment_with_requirements(std::iter::empty())?;
+        assert_eq!(
+            augmented.get_url(&url),
+            HashPolicy::All(std::slice::from_ref(&digest))
+        );
+
+        Ok(())
     }
 }

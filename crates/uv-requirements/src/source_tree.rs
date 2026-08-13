@@ -207,7 +207,9 @@ impl<'a, Context: BuildContext> SourceTreeResolver<'a, Context> {
         // manual match.
         let hashes = match self.hasher {
             HashStrategy::None => HashPolicy::None,
-            HashStrategy::Generate(mode) => HashPolicy::Generate(*mode),
+            HashStrategy::Generate(mode) | HashStrategy::GenerateAndVerify(mode, _) => {
+                HashPolicy::Generate(*mode)
+            }
             HashStrategy::Verify(_) => HashPolicy::Generate(HashGeneration::All),
             HashStrategy::Require(_) => {
                 return Err(anyhow::anyhow!(

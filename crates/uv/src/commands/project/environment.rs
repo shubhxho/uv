@@ -126,9 +126,9 @@ fn cached_environment_resolution_hash(
         HashStrategy::None | HashStrategy::Generate(_) => resolution_hash,
         // Never reuse an environment materialized without hash verification for a lock-backed
         // resolution with the same distributions and expected hashes.
-        HashStrategy::Verify(_) | HashStrategy::Require(_) => {
-            hash_digest(&("verify", resolution_hash))
-        }
+        HashStrategy::GenerateAndVerify(_, _)
+        | HashStrategy::Verify(_)
+        | HashStrategy::Require(_) => hash_digest(&("verify", resolution_hash)),
     }
 }
 

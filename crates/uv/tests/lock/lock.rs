@@ -2,10 +2,20 @@ use anyhow::Result;
 #[cfg(feature = "test-universal")]
 use assert_cmd::assert::OutputAssertExt;
 use assert_fs::prelude::*;
+#[cfg(feature = "test-universal")]
+use flate2::{Compression, write::GzEncoder};
+#[cfg(feature = "test-universal")]
+use futures::{executor::block_on, io::AllowStdIo};
 use indoc::{formatdoc, indoc};
 use insta::assert_snapshot;
 #[cfg(feature = "test-universal")]
 use serde_json::json;
+#[cfg(feature = "test-universal")]
+use sha2::{Digest, Sha256};
+#[cfg(feature = "test-universal")]
+use tar_codec::{ArchiveBuilder as _, EntryMetadata, TarEncoder};
+#[cfg(feature = "test-universal")]
+use tokio_util::compat::FuturesAsyncWriteCompatExt;
 #[cfg(feature = "test-universal")]
 use url::Url;
 #[cfg(feature = "test-universal")]
@@ -1486,6 +1496,314 @@ fn lock_sdist_url() -> Result<()> {
     ----- stderr -----
     Checked 1 package in [TIME]
     ");
+
+    Ok(())
+}
+
+/// Validate a locked source archive before invoking its potentially untrusted build backend.
+#[cfg(feature = "test-universal")]
+#[tokio::test]
+async fn lock_sdist_url_locked_hash_mismatch() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let server = MockServer::start().await;
+    let archive_path = "/files/demo_pkg-1.0.0.tar.gz";
+    let archive_url = format!("{}{archive_path}", server.uri());
+    let sentinel = context.temp_dir.child("backend-executed");
+
+    let pyproject = indoc! {r#"
+        [build-system]
+        requires = []
+        build-backend = "backend"
+        backend-path = ["."]
+    "#};
+    let backend = |side_effect: &str| {
+        formatdoc! {r#"
+            import os
+            from pathlib import Path
+
+            def prepare_metadata_for_build_wheel(metadata_directory, config_settings=None):
+                {side_effect}
+                dist_info = Path(metadata_directory) / "demo_pkg-1.0.0.dist-info"
+                dist_info.mkdir()
+                (dist_info / "METADATA").write_text(
+                    "Metadata-Version: 2.2\nName: demo-pkg\nVersion: 1.0.0\n"
+                )
+                return dist_info.name
+        "#}
+    };
+    let source_distribution = |backend: &str| -> Result<Vec<u8>> {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        let mut archive = TarEncoder::new(AllowStdIo::new(&mut encoder).compat_write()).builder();
+
+        for (path, contents) in [
+            ("demo_pkg-1.0.0/pyproject.toml", pyproject),
+            ("demo_pkg-1.0.0/backend.py", backend),
+        ] {
+            block_on(archive.add_file(path, contents.as_bytes(), EntryMetadata::default()))?;
+        }
+
+        block_on(archive.finish())?;
+        Ok(encoder.finish()?)
+    };
+
+    let trusted_archive = source_distribution(&backend("pass"))?;
+    let replacement_archive = source_distribution(&backend(
+        r#"Path(os.environ["UV_LOCK_TEST_SENTINEL"]).write_text("executed\n")"#,
+    ))?;
+    let trusted_digest = hex::encode(Sha256::digest(&trusted_archive));
+    let replacement_digest = hex::encode(Sha256::digest(&replacement_archive));
+    let mut filters = context.filters();
+    filters.push((&trusted_digest, "[LOCKED_HASH]"));
+    filters.push((&replacement_digest, "[REPLACEMENT_HASH]"));
+
+    Mock::given(method("GET"))
+        .and(path(archive_path))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(trusted_archive))
+        .mount(&server)
+        .await;
+
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(&formatdoc! {r#"
+            [project]
+            name = "project"
+            version = "0.1.0"
+            requires-python = ">=3.12"
+            dependencies = ["demo-pkg @ {archive_url}"]
+        "#})?;
+
+    uv_snapshot!(filters, context.lock().arg("--no-cache"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+
+    insta::with_settings!({
+        filters => filters.clone(),
+    }, {
+        assert_snapshot!(context.read("uv.lock"), @r#"
+        version = 1
+        revision = 3
+        requires-python = ">=3.12"
+
+        [options]
+        exclude-newer = "2024-03-25T00:00:00Z"
+
+        [[package]]
+        name = "demo-pkg"
+        version = "1.0.0"
+        source = { url = "http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz" }
+        sdist = { hash = "sha256:[LOCKED_HASH]" }
+
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = { virtual = "." }
+        dependencies = [
+            { name = "demo-pkg" },
+        ]
+
+        [package.metadata]
+        requires-dist = [{ name = "demo-pkg", url = "http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz" }]
+        "#);
+    });
+
+    uv_snapshot!(filters, context.lock()
+        .arg("--locked")
+        .arg("--refresh")
+        .arg("--no-cache"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+    assert!(!sentinel.exists(), "the trusted backend created a sentinel");
+
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path(archive_path))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(replacement_archive))
+        .mount(&server)
+        .await;
+
+    uv_snapshot!(filters, context.lock()
+        .arg("--locked")
+        .arg("--no-cache")
+        .env("UV_LOCK_TEST_SENTINEL", sentinel.path()), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to generate package metadata for `demo-pkg==1.0.0 @ direct+http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz`
+      Caused by: Hash mismatch for `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz`
+
+        Expected:
+          sha256:[LOCKED_HASH]
+
+        Computed:
+          sha256:[REPLACEMENT_HASH]
+    ");
+    assert!(!sentinel.exists(), "the locked build backend was executed");
+
+    uv_snapshot!(filters, context.lock()
+        .arg("--check")
+        .arg("--no-cache")
+        .env("UV_LOCK_TEST_SENTINEL", sentinel.path()), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to generate package metadata for `demo-pkg==1.0.0 @ direct+http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz`
+      Caused by: Hash mismatch for `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz`
+
+        Expected:
+          sha256:[LOCKED_HASH]
+
+        Computed:
+          sha256:[REPLACEMENT_HASH]
+    ");
+    assert!(!sentinel.exists(), "the checked build backend was executed");
+
+    uv_snapshot!(filters, context.lock()
+        .arg("--locked")
+        .arg("--refresh")
+        .arg("--no-cache")
+        .env("UV_LOCK_TEST_SENTINEL", sentinel.path()), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+      × Failed to download and build `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz`
+      ╰─▶ Hash mismatch for `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz`
+
+          Expected:
+            sha256:[LOCKED_HASH]
+
+          Computed:
+            sha256:[REPLACEMENT_HASH]
+    ");
+    assert!(
+        !sentinel.exists(),
+        "the refreshed locked build backend was executed"
+    );
+
+    uv_snapshot!(filters, context.lock()
+        .arg("--locked")
+        .arg("--upgrade-package")
+        .arg("demo-pkg")
+        .arg("--no-cache")
+        .env("UV_LOCK_TEST_SENTINEL", sentinel.path()), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+      × Failed to download and build `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz`
+      ╰─▶ Hash mismatch for `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz`
+
+          Expected:
+            sha256:[LOCKED_HASH]
+
+          Computed:
+            sha256:[REPLACEMENT_HASH]
+    ");
+    assert!(
+        !sentinel.exists(),
+        "the upgraded locked build backend was executed"
+    );
+
+    uv_snapshot!(filters, context.sync()
+        .arg("--locked")
+        .arg("--no-cache")
+        .env("UV_LOCK_TEST_SENTINEL", sentinel.path()), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to generate package metadata for `demo-pkg==1.0.0 @ direct+http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz`
+      Caused by: Hash mismatch for `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz`
+
+        Expected:
+          sha256:[LOCKED_HASH]
+
+        Computed:
+          sha256:[REPLACEMENT_HASH]
+    ");
+    assert!(!sentinel.exists(), "the synced build backend was executed");
+
+    uv_snapshot!(filters, context.sync()
+        .arg("--no-cache")
+        .env("UV_LOCK_TEST_SENTINEL", sentinel.path()), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to generate package metadata for `demo-pkg==1.0.0 @ direct+http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz`
+      Caused by: Hash mismatch for `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz`
+
+        Expected:
+          sha256:[LOCKED_HASH]
+
+        Computed:
+          sha256:[REPLACEMENT_HASH]
+    ");
+    assert!(
+        !sentinel.exists(),
+        "the default synced build backend was executed"
+    );
+
+    uv_snapshot!(filters, context.sync()
+        .arg("--locked")
+        .arg("--refresh")
+        .arg("--no-cache")
+        .env("UV_LOCK_TEST_SENTINEL", sentinel.path()), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to generate package metadata for `demo-pkg==1.0.0 @ direct+http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz`
+      Caused by: Hash mismatch for `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz`
+
+        Expected:
+          sha256:[LOCKED_HASH]
+
+        Computed:
+          sha256:[REPLACEMENT_HASH]
+    ");
+    assert!(
+        !sentinel.exists(),
+        "the refreshed synced build backend was executed"
+    );
+
+    // An explicitly requested upgrade is allowed to replace the trusted lockfile hash.
+    uv_snapshot!(filters, context.lock()
+        .arg("--upgrade-package")
+        .arg("demo-pkg")
+        .arg("--no-cache")
+        .env("UV_LOCK_TEST_SENTINEL", sentinel.path()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+    assert!(
+        sentinel.exists(),
+        "the upgraded build backend was not executed"
+    );
+
+    insta::with_settings!({
+        filters => filters,
+    }, {
+        assert_snapshot!(context.read("uv.lock"), @r#"
+        version = 1
+        revision = 3
+        requires-python = ">=3.12"
+
+        [options]
+        exclude-newer = "2024-03-25T00:00:00Z"
+
+        [[package]]
+        name = "demo-pkg"
+        version = "1.0.0"
+        source = { url = "http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz" }
+        sdist = { hash = "sha256:[REPLACEMENT_HASH]" }
+
+        [[package]]
+        name = "project"
+        version = "0.1.0"
+        source = { virtual = "." }
+        dependencies = [
+            { name = "demo-pkg" },
+        ]
+
+        [package.metadata]
+        requires-dist = [{ name = "demo-pkg", url = "http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz" }]
+        "#);
+    });
 
     Ok(())
 }

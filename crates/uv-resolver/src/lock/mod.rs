@@ -32,11 +32,11 @@ use uv_distribution_filename::{
 };
 use uv_distribution_types::{
     BuiltDist, DependencyMetadata, DirectUrlBuiltDist, DirectUrlSourceDist, DirectorySourceDist,
-    Dist, FileLocation, GitDirectorySourceDist, GitPathBuiltDist, GitPathSourceDist, Identifier,
-    IndexLocations, IndexMetadata, IndexUrl, Name, PYPI_URL, PathBuiltDist, PathSourceDist,
-    RegistryBuiltDist, RegistryBuiltWheel, RegistrySourceDist, RemoteSource, Requirement,
-    RequirementSource, RequiresPython, ResolvedDist, SimplifiedMarkerTree, StaticMetadata,
-    ToUrlError, UrlString,
+    Dist, FileLocation, GitDirectorySourceDist, GitPathBuiltDist, GitPathSourceDist, HashPolicy,
+    Identifier, IndexLocations, IndexMetadata, IndexUrl, Name, PYPI_URL, PathBuiltDist,
+    PathSourceDist, RegistryBuiltDist, RegistryBuiltWheel, RegistrySourceDist, RemoteSource,
+    Requirement, RequirementSource, RequiresPython, ResolvedDist, SimplifiedMarkerTree,
+    StaticMetadata, ToUrlError, UrlString, VersionId,
 };
 use uv_fs::{
     PortablePath, PortablePathBuf, Simplified, normalize_path, relative_to, try_relative_to_if,
@@ -1351,6 +1351,31 @@ impl Lock {
     /// Returns the [`Package`] entries in this lock.
     pub fn packages(&self) -> &[Package] {
         &self.packages
+    }
+
+    /// Return the trusted hashes for remote source archives recorded in this lock.
+    pub fn direct_source_hashes(&self) -> Result<FxHashMap<VersionId, Vec<HashDigest>>, LockError> {
+        let mut hashes: FxHashMap<VersionId, Vec<HashDigest>> = FxHashMap::default();
+
+        for package in &self.packages {
+            let Source::Direct(url, source) = &package.id.source else {
+                continue;
+            };
+            let Some(hash) = package.sdist.as_ref().and_then(SourceDist::hash) else {
+                continue;
+            };
+
+            let id = VersionId::from_archive(
+                url.to_url().map_err(LockErrorKind::InvalidUrl)?,
+                source.subdirectory.clone().map(Path::into_path_buf),
+            );
+            let digests = hashes.entry(id).or_default();
+            if !digests.contains(&hash.0) {
+                digests.push(hash.0.clone());
+            }
+        }
+
+        Ok(hashes)
     }
 
     /// Return whether every registry artifact in the lockfile has a hash using its index's
@@ -3183,8 +3208,16 @@ impl Lock {
         index: &InMemoryIndex,
         database: &DistributionDatabase<'_, Context>,
     ) -> Result<DistributionMetadata, LockError> {
-        let HashedDist { dist, .. } =
+        let HashedDist { dist, hashes } =
             package.to_dist(root, TagPolicy::Preferred(tags), build_options, markers)?;
+        let locked_hashes = if matches!(&package.id.source, Source::Direct(..))
+            && matches!(&dist, Dist::Source(_))
+            && !hashes.is_empty()
+        {
+            Some(HashPolicy::All(hashes.as_slice()))
+        } else {
+            None
+        };
         let id = dist.distribution_id();
         if let Some(archive) = index
             .distributions()
@@ -3198,11 +3231,13 @@ impl Lock {
                 }
             })
         {
-            return Ok(archive.metadata.clone());
+            if locked_hashes.is_none_or(|policy| policy.matches(archive.hashes.as_slice())) {
+                return Ok(archive.metadata.clone());
+            }
         }
 
         let archive = database
-            .get_or_build_wheel_metadata(&dist, hasher.get(&dist))
+            .get_or_build_wheel_metadata(&dist, locked_hashes.unwrap_or_else(|| hasher.get(&dist)))
             .await
             .map_err(|err| LockErrorKind::Resolution {
                 id: package.id.clone(),
