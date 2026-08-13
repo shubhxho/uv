@@ -22,8 +22,8 @@ pub enum HashStrategy {
     None,
     /// Hashes should be generated (specifically, a SHA-256 hash), but not validated.
     Generate(HashGeneration),
-    /// Known hashes should be validated, while hashes should still be generated for all other
-    /// distributions.
+    /// Known hashes should be validated, while the generation policy applies to distributions
+    /// without known hashes.
     GenerateAndVerify(HashGeneration, Arc<FxHashMap<VersionId, Vec<HashDigest>>>),
     /// Hashes should be validated, if present, but ignored if absent.
     ///
@@ -538,6 +538,7 @@ pub enum HashStrategyError {
 
 #[cfg(test)]
 mod tests {
+    use std::slice;
     use std::str::FromStr;
     use std::sync::Arc;
 
@@ -635,7 +636,7 @@ mod tests {
 
         assert_eq!(
             strategy.get_url(&url),
-            HashPolicy::All(std::slice::from_ref(&digest))
+            HashPolicy::All(slice::from_ref(&digest))
         );
         assert_eq!(
             strategy.get_url(&unknown_url),
@@ -643,7 +644,7 @@ mod tests {
         );
         assert_eq!(
             strategy.get_package(&name, &version),
-            HashPolicy::Any(std::slice::from_ref(&digest))
+            HashPolicy::Any(slice::from_ref(&digest))
         );
         assert_eq!(
             strategy.get_package(&name, &unknown_version),
@@ -653,7 +654,7 @@ mod tests {
         let augmented = strategy.augment_with_requirements(std::iter::empty())?;
         assert_eq!(
             augmented.get_url(&url),
-            HashPolicy::All(std::slice::from_ref(&digest))
+            HashPolicy::All(slice::from_ref(&digest))
         );
 
         Ok(())

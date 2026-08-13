@@ -3230,10 +3230,9 @@ impl Lock {
                     None
                 }
             })
+            && locked_hashes.is_none_or(|policy| policy.matches(archive.hashes.as_slice()))
         {
-            if locked_hashes.is_none_or(|policy| policy.matches(archive.hashes.as_slice())) {
-                return Ok(archive.metadata.clone());
-            }
+            return Ok(archive.metadata.clone());
         }
 
         let archive = database

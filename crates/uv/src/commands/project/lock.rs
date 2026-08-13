@@ -425,7 +425,7 @@ impl<'env> LockOperation<'env> {
                     target,
                     interpreter,
                     Some(existing),
-                    true,
+                    self.mode,
                     check_lockfile_contents,
                     self.constraints,
                     self.refresh,
@@ -479,7 +479,7 @@ impl<'env> LockOperation<'env> {
                     target,
                     interpreter,
                     existing,
-                    false,
+                    self.mode,
                     check_lockfile_contents,
                     self.constraints,
                     self.refresh,
@@ -513,7 +513,7 @@ async fn do_lock(
     target: LockTarget<'_>,
     interpreter: &Interpreter,
     existing_lock: Option<Lock>,
-    locked: bool,
+    mode: LockMode<'_>,
     check_lockfile_contents: Option<String>,
     external: Vec<NameRequirementSpecification>,
     refresh: Option<&Refresh>,
@@ -838,7 +838,9 @@ async fn do_lock(
         .build_options(build_options.clone())
         .artifact_environments(artifact_environments.clone())
         .build();
-    let hasher = if locked && let Some(existing_lock) = existing_lock.as_ref() {
+    let hasher = if matches!(mode, LockMode::Locked(..))
+        && let Some(existing_lock) = existing_lock.as_ref()
+    {
         let hashes = existing_lock.direct_source_hashes()?;
         if hashes.is_empty() {
             HashStrategy::Generate(HashGeneration::Url)
