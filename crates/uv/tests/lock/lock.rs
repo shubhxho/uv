@@ -1877,7 +1877,7 @@ async fn lock_sdist_registry_locked_hash_mismatch() -> Result<()> {
     ");
     let locked = context.read("uv.lock");
 
-    // Neither a valid replacement nor malformed bytes may reach the extractor.
+    // Neither a valid replacement nor malformed bytes may be published to the cache.
     for contents in [replacement_archive, malformed_archive.to_vec()] {
         server.reset().await;
         Mock::given(method("GET"))
@@ -1922,7 +1922,7 @@ async fn lock_sdist_registry_locked_hash_mismatch() -> Result<()> {
             assert_ne!(
                 entry?.file_name(),
                 "backend.py",
-                "the rejected archive was extracted"
+                "the rejected archive was retained in the cache"
             );
         }
     }
@@ -1998,7 +1998,7 @@ async fn lock_sdist_registry_changed_index_locked_hash_mismatch() -> Result<()> 
     ");
     let locked = context.read("uv.lock");
 
-    // Neither a valid replacement nor malformed bytes may reach the extractor.
+    // Neither a valid replacement nor malformed bytes may be published to the cache.
     for contents in [replacement_archive, malformed_archive.to_vec()] {
         server.reset().await;
         simple_index["files"][0]["hashes"] =
@@ -2045,7 +2045,7 @@ async fn lock_sdist_registry_changed_index_locked_hash_mismatch() -> Result<()> 
             assert_ne!(
                 entry?.file_name(),
                 "backend.py",
-                "the rejected archive was extracted"
+                "the rejected archive was retained in the cache"
             );
         }
     }
@@ -2121,7 +2121,7 @@ async fn lock_sdist_registry_missing_index_locked_hash_mismatch() -> Result<()> 
     ");
     let locked = context.read("uv.lock");
 
-    // Neither a valid replacement nor malformed bytes may reach the extractor.
+    // Neither a valid replacement nor malformed bytes may be published to the cache.
     for contents in [replacement_archive, malformed_archive.to_vec()] {
         server.reset().await;
         simple_index["files"][0]["hashes"] = json!({});
@@ -2167,7 +2167,7 @@ async fn lock_sdist_registry_missing_index_locked_hash_mismatch() -> Result<()> 
             assert_ne!(
                 entry?.file_name(),
                 "backend.py",
-                "the rejected archive was extracted"
+                "the rejected archive was retained in the cache"
             );
         }
     }
@@ -2220,7 +2220,7 @@ async fn lock_sdist_url_root_subdirectory_locked_hash_mismatch() -> Result<()> {
     ");
     let locked = context.read("uv.lock");
 
-    // Neither a valid replacement nor malformed bytes may reach the extractor.
+    // Neither a valid replacement nor malformed bytes may be published to the cache.
     for contents in [replacement_archive, malformed_archive.to_vec()] {
         server.reset().await;
         Mock::given(method("GET"))
@@ -2255,7 +2255,7 @@ async fn lock_sdist_url_root_subdirectory_locked_hash_mismatch() -> Result<()> {
             assert_ne!(
                 entry?.file_name(),
                 "backend.py",
-                "the rejected archive was extracted"
+                "the rejected archive was retained in the cache"
             );
         }
     }
@@ -2308,7 +2308,7 @@ async fn lock_sdist_url_nested_subdirectory_locked_hash_mismatch() -> Result<()>
     ");
     let locked = context.read("uv.lock");
 
-    // Neither a valid replacement nor malformed bytes may reach the extractor.
+    // Neither a valid replacement nor malformed bytes may be published to the cache.
     for contents in [replacement_archive, malformed_archive.to_vec()] {
         server.reset().await;
         Mock::given(method("GET"))
@@ -2343,7 +2343,7 @@ async fn lock_sdist_url_nested_subdirectory_locked_hash_mismatch() -> Result<()>
             assert_ne!(
                 entry?.file_name(),
                 "backend.py",
-                "the rejected archive was extracted"
+                "the rejected archive was retained in the cache"
             );
         }
     }
@@ -2351,10 +2351,10 @@ async fn lock_sdist_url_nested_subdirectory_locked_hash_mismatch() -> Result<()>
     Ok(())
 }
 
-/// A rejected source archive must not be extracted into the cache.
+/// A rejected source archive must not be published to the cache.
 #[cfg(feature = "test-universal")]
 #[tokio::test]
-async fn lock_sdist_url_rejected_archive_not_extracted() -> Result<()> {
+async fn lock_sdist_url_rejected_archive_not_cached() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     let server = MockServer::start().await;
     let archive_path = "/files/demo_pkg-1.0.0.tar.gz";
@@ -2396,7 +2396,7 @@ async fn lock_sdist_url_rejected_archive_not_extracted() -> Result<()> {
     ");
     let locked = context.read("uv.lock");
 
-    // Neither a valid replacement nor malformed bytes may reach the extractor.
+    // Neither a valid replacement nor malformed bytes may be published to the cache.
     for contents in [replacement_archive, malformed_archive.to_vec()] {
         server.reset().await;
         Mock::given(method("GET"))
@@ -2428,13 +2428,39 @@ async fn lock_sdist_url_rejected_archive_not_extracted() -> Result<()> {
         );
         assert_eq!(context.read("uv.lock"), locked);
         for entry in WalkDir::new(context.cache_dir.path()) {
+            let entry = entry?;
             assert_ne!(
-                entry?.file_name(),
+                entry.file_name(),
                 "backend.py",
-                "the rejected archive was extracted"
+                "the rejected archive was retained in the cache"
+            );
+            assert_ne!(
+                entry.file_name(),
+                "revision.http",
+                "the rejected archive was published to the cache"
             );
         }
     }
+
+    // If the malformed bytes match the trusted hash, preserve the extraction error.
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path(archive_path))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(malformed_archive))
+        .mount(&server)
+        .await;
+    context
+        .temp_dir
+        .child("uv.lock")
+        .write_str(&locked.replace(&trusted_digest, &malformed_digest))?;
+    uv_snapshot!(filters, context.lock().arg("--locked").arg("--refresh"), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+      × Failed to download and build `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz`
+      ├─▶ Failed to extract archive: demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz
+      ├─▶ I/O operation failed during extraction
+      ╰─▶ Invalid gzip header
+    ");
 
     Ok(())
 }
@@ -2491,7 +2517,7 @@ async fn lock_sdist_url_equivalent_subdirectory_locked_hash_mismatch() -> Result
             .replace("#subdirectory=nested", "#subdirectory=nested/../nested"),
     )?;
 
-    // Neither a valid replacement nor malformed bytes may reach the extractor.
+    // Neither a valid replacement nor malformed bytes may be published to the cache.
     for contents in [replacement_archive, malformed_archive.to_vec()] {
         server.reset().await;
         Mock::given(method("GET"))
@@ -2526,7 +2552,7 @@ async fn lock_sdist_url_equivalent_subdirectory_locked_hash_mismatch() -> Result
             assert_ne!(
                 entry?.file_name(),
                 "backend.py",
-                "the rejected archive was extracted"
+                "the rejected archive was retained in the cache"
             );
         }
     }
@@ -2534,10 +2560,10 @@ async fn lock_sdist_url_equivalent_subdirectory_locked_hash_mismatch() -> Result
     Ok(())
 }
 
-/// A frozen sync must reject a replaced local archive before extracting it.
+/// A frozen sync must reject a replaced local archive before publishing it to the cache.
 #[cfg(feature = "test-universal")]
 #[test]
-fn lock_sdist_path_rejected_archive_not_extracted() -> Result<()> {
+fn lock_sdist_path_rejected_archive_not_cached() -> Result<()> {
     let context = uv_test::test_context!("3.12");
     let archive = context.temp_dir.child("demo_pkg-1.0.0.tar.gz");
     let sentinel = context.temp_dir.child("backend-executed");
@@ -2604,7 +2630,7 @@ fn lock_sdist_path_rejected_archive_not_extracted() -> Result<()> {
             assert_ne!(
                 entry?.file_name(),
                 "backend.py",
-                "the rejected archive was extracted"
+                "the rejected archive was retained in the cache"
             );
         }
     }
@@ -2692,7 +2718,7 @@ async fn lock_sdist_url_cache_heal_hash_mismatch() -> Result<()> {
         assert_ne!(
             entry?.file_name(),
             "backend.py",
-            "cache repair extracted the replacement"
+            "cache repair retained the replacement"
         );
     }
     Ok(())

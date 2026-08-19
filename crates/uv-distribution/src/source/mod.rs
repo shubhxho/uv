@@ -17,7 +17,7 @@ use std::sync::Arc;
 use fs_err::tokio as fs;
 use futures::{FutureExt, TryStreamExt};
 use reqwest::{Response, StatusCode};
-use tokio::io::{AsyncRead, AsyncSeekExt, AsyncWriteExt, BufWriter};
+use tokio::io::AsyncRead;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 use tracing::{Instrument, debug, info_span, instrument, warn};
 use url::Url;
@@ -3785,7 +3785,7 @@ struct ArchivePolicy<'a> {
     expected_size: Option<u64>,
 }
 
-/// Extract a source archive, staging the compressed bytes first when hashes must be verified.
+/// Extract a source archive into a temporary directory, validating it before cache publication.
 async fn extract_archive(
     reader: impl AsyncRead + Unpin,
     source: &BuildableSource<'_>,
@@ -3801,28 +3801,20 @@ async fn extract_archive(
         .collect::<Vec<_>>();
     let mut hasher = HashReader::new(reader, &mut hashers);
 
-    // A rejected archive must never reach the extractor or leave an extracted cache entry.
-    // Keep the ordinary streaming path for downloads without trusted hashes.
-    let archive = if policy.hashes.requires_validation() || !policy.existing_hashes.is_empty() {
-        let file = tempfile::tempfile_in(target).map_err(Error::CacheWrite)?;
-        let mut archive =
-            BufWriter::new(fs::File::from_std(fs_err::File::from_parts(file, target)));
-        tokio::io::copy(&mut hasher, &mut archive)
-            .await
-            .map_err(Error::CacheWrite)?;
-        archive.flush().await.map_err(Error::CacheWrite)?;
-        let mut archive = archive.into_inner();
-        archive.rewind().await.map_err(Error::CacheRead)?;
-        Some(archive)
-    } else {
-        uv_extract::stream::archive(&mut hasher, ext, target)
-            .await
-            .map_err(|err| Error::Extract(source.to_string(), err))?;
-        if !policy.algorithms.is_empty() || policy.expected_size.is_some() {
-            hasher.finish().await.map_err(Error::HashExhaustion)?;
-        }
-        None
+    // The caller owns the temporary directory and only publishes it after this function succeeds.
+    // When hashes must be verified, finish hashing even if extraction fails so a malformed
+    // replacement is reported as a hash mismatch rather than an extraction error.
+    let verify_hashes = policy.hashes.requires_validation() || !policy.existing_hashes.is_empty();
+    let extraction = match uv_extract::stream::archive(&mut hasher, ext, target)
+        .await
+        .map(|_| ())
+    {
+        Err(err) if !verify_hashes => return Err(Error::Extract(source.to_string(), err)),
+        result => result,
     };
+    if verify_hashes || !policy.algorithms.is_empty() || policy.expected_size.is_some() {
+        hasher.finish().await.map_err(Error::HashExhaustion)?;
+    }
 
     let size = hasher.bytes_read();
     if let Some(expected) = policy.expected_size
@@ -3838,22 +3830,18 @@ async fn extract_archive(
         .into_iter()
         .map(HashDigest::from)
         .collect::<Vec<_>>();
-    if let Some(archive) = archive {
-        if policy.hashes.requires_validation() && !policy.hashes.matches(&hashes) {
-            return Err(Error::hash_mismatch(
-                source.to_string(),
-                policy.hashes.digests(),
-                &hashes,
-            ));
-        }
-        for existing in policy.existing_hashes {
-            if !hashes.contains(existing) {
-                return Err(Error::CacheHeal(source.to_string(), existing.algorithm()));
-            }
-        }
-        uv_extract::stream::archive(archive, ext, target)
-            .await
-            .map_err(|err| Error::Extract(source.to_string(), err))?;
+    if policy.hashes.requires_validation() && !policy.hashes.matches(&hashes) {
+        return Err(Error::hash_mismatch(
+            source.to_string(),
+            policy.hashes.digests(),
+            &hashes,
+        ));
     }
+    for existing in policy.existing_hashes {
+        if !hashes.contains(existing) {
+            return Err(Error::CacheHeal(source.to_string(), existing.algorithm()));
+        }
+    }
+    extraction.map_err(|err| Error::Extract(source.to_string(), err))?;
     Ok((hashes, size))
 }
