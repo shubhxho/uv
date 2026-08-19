@@ -842,7 +842,7 @@ async fn do_lock(
     let hasher = if matches!(mode, LockMode::Locked(..))
         && let Some(existing_lock) = existing_lock.as_ref()
     {
-        let hashes = existing_lock.resolution_hashes()?;
+        let hashes = existing_lock.resolution_hashes(target.install_path())?;
         if hashes.is_empty() {
             HashStrategy::generate(HashGeneration::Url)
         } else {

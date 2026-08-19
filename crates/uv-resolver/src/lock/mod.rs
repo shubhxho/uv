@@ -1354,7 +1354,10 @@ impl Lock {
     }
 
     /// Return trusted registry artifact and direct-source hashes for an existing-lock resolution.
-    pub fn resolution_hashes(&self) -> Result<FxHashMap<VersionId, Vec<HashDigest>>, LockError> {
+    pub fn resolution_hashes(
+        &self,
+        root: &Path,
+    ) -> Result<FxHashMap<VersionId, Vec<HashDigest>>, LockError> {
         let mut hashes: FxHashMap<VersionId, Vec<HashDigest>> = FxHashMap::default();
 
         for package in &self.packages {
@@ -1380,6 +1383,10 @@ impl Lock {
                         HashDigests::from(hash.0.clone()),
                     )
                 }
+                Source::Path(path) => (
+                    VersionId::from_path(&absolute_path(root, path)?),
+                    package.hashes(),
+                ),
                 _ => continue,
             };
             if package_hashes.is_empty() {
@@ -3229,7 +3236,7 @@ impl Lock {
         let HashedDist { dist, hashes } =
             package.to_dist(root, TagPolicy::Preferred(tags), build_options, markers)?;
         let locked_hashes = match (&package.id.source, &dist) {
-            (Source::Direct(..), Dist::Source(_)) if !hashes.is_empty() => {
+            (Source::Direct(..) | Source::Path(_), Dist::Source(_)) if !hashes.is_empty() => {
                 Some(HashPolicy::All(hashes.as_slice()))
             }
             (Source::Registry(_), Dist::Source(_)) if !hashes.is_empty() => {

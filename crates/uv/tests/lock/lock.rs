@@ -2469,6 +2469,117 @@ async fn lock_sdist_url_equivalent_subdirectory_locked_hash_mismatch() -> Result
     Ok(())
 }
 
+/// Existing-lock validation and locked resolution must verify local source archives.
+#[cfg(feature = "test-universal")]
+#[test]
+fn lock_sdist_path_locked_hash_mismatch() -> Result<()> {
+    let context = uv_test::test_context!("3.12");
+    let archive = context.temp_dir.child("demo_pkg-1.0.0.tar.gz");
+    let sentinel = context.temp_dir.child("backend-executed");
+    let trusted = locked_source_archive("pass", "")?;
+    let replacement = locked_source_archive(
+        r#"Path(os.environ["UV_LOCK_TEST_SENTINEL"]).write_text("executed\n")"#,
+        "",
+    )?;
+
+    archive.write_binary(&trusted)?;
+    context
+        .temp_dir
+        .child("pyproject.toml")
+        .write_str(indoc! {r#"
+        [project]
+        name = "project"
+        version = "0.1.0"
+        requires-python = ">=3.12"
+        dependencies = ["demo-pkg"]
+
+        [tool.uv.sources]
+        demo-pkg = { path = "demo_pkg-1.0.0.tar.gz" }
+    "#})?;
+    uv_snapshot!(context.filters(), context.lock().arg("--no-cache"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+    let locked = context.read("uv.lock");
+
+    archive.write_binary(&replacement)?;
+    uv_snapshot!(context.filters(), context.lock().arg("--locked").arg("--no-cache")
+        .env("UV_LOCK_TEST_SENTINEL", sentinel.path()), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to generate package metadata for `demo-pkg==1.0.0 @ path+demo_pkg-1.0.0.tar.gz`
+      Caused by: Hash mismatch for `demo-pkg @ file://[TEMP_DIR]/demo_pkg-1.0.0.tar.gz`
+
+        Expected:
+          sha256:1dfac3679ac5fa004e73685633ee28fa14c8e678efd1ff17f8f0ec1db53b9482
+
+        Computed:
+          sha256:e43644c723229183647d3074ca0dea53264c065e0d09ff59fb47c659dfb345bb
+    ");
+    assert!(!sentinel.exists(), "the locked backend was executed");
+
+    uv_snapshot!(context.filters(), context.lock().arg("--locked").arg("--refresh").arg("--no-cache")
+        .env("UV_LOCK_TEST_SENTINEL", sentinel.path()), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+      × Failed to build `demo-pkg @ file://[TEMP_DIR]/demo_pkg-1.0.0.tar.gz`
+      ╰─▶ Hash mismatch for `demo-pkg @ file://[TEMP_DIR]/demo_pkg-1.0.0.tar.gz`
+
+          Expected:
+            sha256:1dfac3679ac5fa004e73685633ee28fa14c8e678efd1ff17f8f0ec1db53b9482
+
+          Computed:
+            sha256:e43644c723229183647d3074ca0dea53264c065e0d09ff59fb47c659dfb345bb
+    ");
+    assert!(!sentinel.exists(), "the refreshed backend was executed");
+
+    uv_snapshot!(context.filters(), context.sync().arg("--locked").arg("--no-cache")
+        .env("UV_LOCK_TEST_SENTINEL", sentinel.path()), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to generate package metadata for `demo-pkg==1.0.0 @ path+demo_pkg-1.0.0.tar.gz`
+      Caused by: Hash mismatch for `demo-pkg @ file://[TEMP_DIR]/demo_pkg-1.0.0.tar.gz`
+
+        Expected:
+          sha256:1dfac3679ac5fa004e73685633ee28fa14c8e678efd1ff17f8f0ec1db53b9482
+
+        Computed:
+          sha256:e43644c723229183647d3074ca0dea53264c065e0d09ff59fb47c659dfb345bb
+    ");
+    assert!(!sentinel.exists(), "the synced backend was executed");
+
+    uv_snapshot!(context.filters(), context.sync().arg("--no-cache")
+        .env("UV_LOCK_TEST_SENTINEL", sentinel.path()), @"
+    exit_code: 2 (failure)
+    ----- stderr -----
+    error: Failed to generate package metadata for `demo-pkg==1.0.0 @ path+demo_pkg-1.0.0.tar.gz`
+      Caused by: Hash mismatch for `demo-pkg @ file://[TEMP_DIR]/demo_pkg-1.0.0.tar.gz`
+
+        Expected:
+          sha256:1dfac3679ac5fa004e73685633ee28fa14c8e678efd1ff17f8f0ec1db53b9482
+
+        Computed:
+          sha256:e43644c723229183647d3074ca0dea53264c065e0d09ff59fb47c659dfb345bb
+    ");
+    assert!(
+        !sentinel.exists(),
+        "the default synced backend was executed"
+    );
+    assert_eq!(context.read("uv.lock"), locked);
+
+    // An explicitly unlocked upgrade can accept new archive contents.
+    uv_snapshot!(context.filters(), context.lock().arg("--upgrade-package").arg("demo-pkg").arg("--no-cache")
+        .env("UV_LOCK_TEST_SENTINEL", sentinel.path()), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Resolved 2 packages in [TIME]
+    ");
+    assert!(sentinel.exists(), "the upgraded backend was not executed");
+    assert_ne!(context.read("uv.lock"), locked);
+    Ok(())
+}
+
 /// A frozen sync must reject a replaced local archive before publishing it to the cache.
 #[cfg(feature = "test-universal")]
 #[test]
