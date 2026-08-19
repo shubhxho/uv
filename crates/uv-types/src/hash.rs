@@ -16,157 +16,124 @@ use uv_pypi_types::{HashAlgorithm, HashDigest, HashDigests, HashError, ResolverM
 use uv_redacted::DisplaySafeUrl;
 
 #[derive(Debug, Default, Clone)]
-pub enum HashStrategy {
-    /// No hash policy is specified.
+pub struct HashStrategy {
+    generation: Option<HashGeneration>,
+    verification: HashVerification,
+}
+
+#[derive(Debug, Default, Clone)]
+pub enum HashVerification {
+    /// Hashes do not need to be validated.
     #[default]
     None,
-    /// Hashes should be generated (specifically, a SHA-256 hash), but not validated.
-    Generate(HashGeneration),
-    /// Known hashes should be validated, while the generation policy applies to distributions
-    /// without known hashes.
-    GenerateAndVerify(HashGeneration, Arc<FxHashMap<VersionId, Vec<HashDigest>>>),
-    /// Hashes should be validated, if present, but ignored if absent.
-    ///
-    /// If necessary, hashes should be generated to ensure that the archive is valid.
-    Verify(Arc<FxHashMap<VersionId, Vec<HashDigest>>>),
-    /// Hashes should be validated against a pre-defined list of hashes.
-    ///
-    /// If necessary, hashes should be generated to ensure that the archive is valid.
-    Require(Arc<FxHashMap<VersionId, Vec<HashDigest>>>),
+    /// Validate known hashes, without requiring hashes for other distributions.
+    IfPresent(Arc<FxHashMap<VersionId, Vec<HashDigest>>>),
+    /// Every distribution must have a matching trusted hash.
+    Required(Arc<FxHashMap<VersionId, Vec<HashDigest>>>),
 }
 
 impl HashStrategy {
+    /// Generate hashes according to the given policy.
+    pub fn generate(generation: HashGeneration) -> Self {
+        Self {
+            generation: Some(generation),
+            ..Self::default()
+        }
+    }
+
+    /// Validate hashes when present.
+    pub fn verify(hashes: Arc<FxHashMap<VersionId, Vec<HashDigest>>>) -> Self {
+        Self::default().with_verification(HashVerification::IfPresent(hashes))
+    }
+
+    /// Require a matching trusted hash for every distribution.
+    pub fn require(hashes: Arc<FxHashMap<VersionId, Vec<HashDigest>>>) -> Self {
+        Self::default().with_verification(HashVerification::Required(hashes))
+    }
+
+    /// Set verification independently of hash generation.
+    #[must_use]
+    pub fn with_verification(mut self, verification: HashVerification) -> Self {
+        self.verification = verification;
+        self
+    }
+
+    /// Return the hash generation policy.
+    pub fn generation(&self) -> Option<HashGeneration> {
+        self.generation
+    }
+
+    /// Return the hash verification policy.
+    pub fn verification(&self) -> &HashVerification {
+        &self.verification
+    }
+
     /// Return the [`HashPolicy`] for the given distribution.
     pub fn get<T: DistributionMetadata>(&self, distribution: &T) -> HashPolicy<'_> {
-        match self {
-            Self::None => HashPolicy::None,
-            Self::Generate(mode) => HashPolicy::Generate(*mode),
-            Self::GenerateAndVerify(mode, hashes) => {
-                let id = distribution.version_id();
-                if let Some(hashes) = hashes.get(&id) {
-                    hash_policy(&id, hashes.as_slice())
-                } else {
-                    HashPolicy::Generate(*mode)
-                }
-            }
-            Self::Verify(hashes) => {
-                let id = distribution.version_id();
-                if let Some(hashes) = hashes.get(&id) {
-                    hash_policy(&id, hashes.as_slice())
-                } else {
-                    HashPolicy::None
-                }
-            }
-            Self::Require(hashes) => {
-                let id = distribution.version_id();
-                hash_policy(&id, hashes.get(&id).map(Vec::as_slice).unwrap_or_default())
-            }
-        }
+        self.get_id(&distribution.version_id())
     }
 
     /// Return the [`HashPolicy`] for the given registry-based package.
     pub fn get_package(&self, name: &PackageName, version: &Version) -> HashPolicy<'_> {
-        let id = VersionId::from_registry(name.clone(), version.clone());
-        match self {
-            Self::None => HashPolicy::None,
-            Self::Generate(mode) => HashPolicy::Generate(*mode),
-            Self::GenerateAndVerify(mode, hashes) => {
-                if let Some(hashes) = hashes.get(&id) {
-                    HashPolicy::Any(hashes.as_slice())
-                } else {
-                    HashPolicy::Generate(*mode)
-                }
-            }
-            Self::Verify(hashes) => {
-                if let Some(hashes) = hashes.get(&id) {
-                    HashPolicy::Any(hashes.as_slice())
-                } else {
-                    HashPolicy::None
-                }
-            }
-            Self::Require(hashes) => {
-                HashPolicy::Any(hashes.get(&id).map(Vec::as_slice).unwrap_or_default())
-            }
-        }
+        self.get_id(&VersionId::from_registry(name.clone(), version.clone()))
     }
 
     /// Return the [`HashPolicy`] for the given direct URL package.
     ///
     /// A direct URL identifies a single concrete artifact, so every provided digest must match.
     pub fn get_url(&self, url: &DisplaySafeUrl) -> HashPolicy<'_> {
-        let id = VersionId::from_url(url);
-        match self {
-            Self::None => HashPolicy::None,
-            Self::Generate(mode) => HashPolicy::Generate(*mode),
-            Self::GenerateAndVerify(mode, hashes) => {
-                if let Some(hashes) = hashes.get(&id) {
-                    HashPolicy::All(hashes.as_slice())
-                } else {
-                    HashPolicy::Generate(*mode)
+        self.get_id(&VersionId::from_url(url))
+    }
+
+    fn get_id(&self, id: &VersionId) -> HashPolicy<'_> {
+        match &self.verification {
+            HashVerification::IfPresent(hashes) => {
+                if let Some(hashes) = hashes.get(id) {
+                    return hash_policy(id, hashes);
                 }
             }
-            Self::Verify(hashes) => {
-                if let Some(hashes) = hashes.get(&id) {
-                    HashPolicy::All(hashes.as_slice())
-                } else {
-                    HashPolicy::None
-                }
+            HashVerification::Required(hashes) => {
+                return hash_policy(id, hashes.get(id).map(Vec::as_slice).unwrap_or_default());
             }
-            Self::Require(hashes) => {
-                HashPolicy::All(hashes.get(&id).map(Vec::as_slice).unwrap_or_default())
-            }
+            HashVerification::None => {}
         }
+        self.generation
+            .map_or(HashPolicy::None, HashPolicy::Generate)
     }
 
     /// Returns `true` if the given registry-based package is allowed.
     pub fn allows_package(&self, name: &PackageName, version: &Version) -> bool {
-        match self {
-            Self::None => true,
-            Self::Generate(_) => true,
-            Self::GenerateAndVerify(_, _) => true,
-            Self::Verify(_) => true,
-            Self::Require(hashes) => {
+        match &self.verification {
+            HashVerification::Required(hashes) => {
                 hashes.contains_key(&VersionId::from_registry(name.clone(), version.clone()))
             }
+            HashVerification::None | HashVerification::IfPresent(_) => true,
         }
     }
 
     /// Returns `true` if the given direct URL package is allowed.
     pub fn allows_url(&self, url: &DisplaySafeUrl) -> bool {
-        match self {
-            Self::None => true,
-            Self::Generate(_) => true,
-            Self::GenerateAndVerify(_, _) => true,
-            Self::Verify(_) => true,
-            Self::Require(hashes) => hashes.contains_key(&VersionId::from_url(url)),
+        match &self.verification {
+            HashVerification::Required(hashes) => hashes.contains_key(&VersionId::from_url(url)),
+            HashVerification::None | HashVerification::IfPresent(_) => true,
         }
     }
 
     /// Return a [`HashStrategy`] augmented with archive URL hashes discovered in additional
     /// requirements after the initial command-line parse.
     pub fn augment_with_requirements<'a>(
-        self,
+        mut self,
         requirements: impl Iterator<Item = &'a Requirement>,
     ) -> Result<Self, HashStrategyError> {
-        Ok(match self {
-            Self::None => Self::None,
-            Self::Generate(mode) => Self::Generate(mode),
-            Self::GenerateAndVerify(mode, hashes) => Self::GenerateAndVerify(mode, hashes),
-            Self::Verify(existing) => {
-                if let Some(hashes) = Self::augment_hashes(existing.as_ref(), requirements)? {
-                    Self::Verify(Arc::new(hashes))
-                } else {
-                    Self::Verify(existing)
+        match &mut self.verification {
+            HashVerification::None => {}
+            HashVerification::IfPresent(existing) | HashVerification::Required(existing) => {
+                if let Some(hashes) = Self::augment_hashes(existing, requirements)? {
+                    *existing = Arc::new(hashes);
                 }
             }
-            Self::Require(existing) => {
-                if let Some(hashes) = Self::augment_hashes(existing.as_ref(), requirements)? {
-                    Self::Require(Arc::new(hashes))
-                } else {
-                    Self::Require(existing)
-                }
-            }
-        })
+        }
+        Ok(self)
     }
 
     /// Generate the required hashes from a set of [`UnresolvedRequirement`] entries.
@@ -325,8 +292,8 @@ impl HashStrategy {
             .chain(requirement_hashes)
             .collect();
         match mode {
-            HashCheckingMode::Verify => Ok(Self::Verify(Arc::new(hashes))),
-            HashCheckingMode::Require => Ok(Self::Require(Arc::new(hashes))),
+            HashCheckingMode::Verify => Ok(Self::verify(Arc::new(hashes))),
+            HashCheckingMode::Require => Ok(Self::require(Arc::new(hashes))),
         }
     }
 
@@ -352,8 +319,8 @@ impl HashStrategy {
         }
 
         match mode {
-            HashCheckingMode::Verify => Ok(Self::Verify(Arc::new(hashes))),
-            HashCheckingMode::Require => Ok(Self::Require(Arc::new(hashes))),
+            HashCheckingMode::Verify => Ok(Self::verify(Arc::new(hashes))),
+            HashCheckingMode::Require => Ok(Self::require(Arc::new(hashes))),
         }
     }
 
@@ -554,7 +521,7 @@ mod tests {
     use uv_pypi_types::HashDigest;
     use uv_redacted::DisplaySafeUrl;
 
-    use super::HashStrategy;
+    use super::{HashStrategy, HashVerification};
 
     fn requirement(url: &str) -> Requirement {
         Requirement {
@@ -632,7 +599,8 @@ mod tests {
                 vec![digest.clone()],
             ),
         ]);
-        let strategy = HashStrategy::GenerateAndVerify(HashGeneration::All, Arc::new(hashes));
+        let strategy = HashStrategy::generate(HashGeneration::All)
+            .with_verification(HashVerification::IfPresent(Arc::new(hashes)));
 
         assert_eq!(
             strategy.get_url(&url),
@@ -657,6 +625,21 @@ mod tests {
             HashPolicy::All(slice::from_ref(&digest))
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn required_hashes_take_precedence_over_generation() -> Result<(), Box<dyn std::error::Error>> {
+        let url: DisplaySafeUrl = "https://example.com/anyio-4.0.0.tar.gz".parse()?;
+        let name: PackageName = "anyio".parse()?;
+        let version: Version = "4.0.0".parse()?;
+        let strategy = HashStrategy::generate(HashGeneration::All)
+            .with_verification(HashVerification::Required(Arc::default()));
+
+        assert_eq!(strategy.get_url(&url), HashPolicy::All(&[]));
+        assert_eq!(strategy.get_package(&name, &version), HashPolicy::Any(&[]));
+        assert!(!strategy.allows_url(&url));
+        assert!(!strategy.allows_package(&name, &version));
         Ok(())
     }
 }

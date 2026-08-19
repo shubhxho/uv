@@ -39,7 +39,8 @@ use uv_resolver::{
 use uv_scripts::Pep723Script;
 use uv_settings::PythonInstallMirrors;
 use uv_types::{
-    BuildContext, BuildIsolation, EmptyInstalledPackages, HashStrategy, SourceTreeEditablePolicy,
+    BuildContext, BuildIsolation, EmptyInstalledPackages, HashStrategy, HashVerification,
+    SourceTreeEditablePolicy,
 };
 use uv_warnings::{warn_user, warn_user_once};
 use uv_workspace::{
@@ -843,12 +844,13 @@ async fn do_lock(
     {
         let hashes = existing_lock.direct_source_hashes()?;
         if hashes.is_empty() {
-            HashStrategy::Generate(HashGeneration::Url)
+            HashStrategy::generate(HashGeneration::Url)
         } else {
-            HashStrategy::GenerateAndVerify(HashGeneration::Url, Arc::new(hashes))
+            HashStrategy::generate(HashGeneration::Url)
+                .with_verification(HashVerification::IfPresent(Arc::new(hashes)))
         }
     } else {
-        HashStrategy::Generate(HashGeneration::Url)
+        HashStrategy::generate(HashGeneration::Url)
     };
 
     // TODO(charlie): These are all default values. We should consider whether we want to make them
