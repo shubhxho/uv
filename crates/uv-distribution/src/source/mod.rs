@@ -17,7 +17,6 @@ use std::sync::Arc;
 use fs_err::tokio as fs;
 use futures::{FutureExt, TryStreamExt};
 use reqwest::{Response, StatusCode};
-use tokio::io::AsyncRead;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 use tracing::{Instrument, debug, info_span, instrument, warn};
 use url::Url;
@@ -2852,7 +2851,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         ext: SourceDistExtension,
         target: &Path,
         algorithms: &[HashAlgorithm],
-        hashes: HashPolicy<'_>,
+        hash_policy: HashPolicy<'_>,
         existing_hashes: &[HashDigest],
     ) -> Result<(Vec<HashDigest>, u64), Error> {
         let temp_dir = tempfile::tempdir_in(
@@ -2867,6 +2866,28 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             .map_err(std::io::Error::other)
             .into_async_read();
 
+        // Create a hasher for each hash algorithm.
+        let mut hashers = algorithms
+            .iter()
+            .copied()
+            .map(Hasher::from)
+            .collect::<Vec<_>>();
+        let mut hasher = HashReader::new(reader.compat(), &mut hashers);
+
+        // Download and extract into a temporary directory. The source tree is not moved into
+        // its cache entry until extraction and verification both succeed.
+        let verify_hashes = hash_policy.requires_validation() || !existing_hashes.is_empty();
+        let span = info_span!("download_source_dist", source_dist = %source);
+        let extraction_error =
+            match uv_extract::stream::archive(&mut hasher, ext, temp_dir.path()).await {
+                Ok(_) => None,
+                Err(err) if !verify_hashes => return Err(Error::Extract(source.to_string(), err)),
+                // Check the complete hash first, so a malformed replacement is still reported as a
+                // hash mismatch. If the bytes are trusted, return this extraction error instead.
+                Err(err) => Some(err),
+            };
+        drop(span);
+
         let expected_size = match source {
             BuildableSource::Dist(SourceDist::Registry(dist)) if dist.size_is_authoritative => {
                 dist.size()
@@ -2874,19 +2895,29 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             BuildableSource::Dist(SourceDist::DirectUrl(dist)) => dist.size(),
             _ => None,
         };
-        let (hashes, size) = extract_archive(
-            reader.compat(),
-            source,
-            ext,
-            temp_dir.path(),
-            &ArchivePolicy {
-                algorithms,
-                hashes,
-                existing_hashes,
-                expected_size,
-            },
-        )
-        .await?;
+
+        // Exhaust the reader to hash the complete archive and validate its size.
+        if verify_hashes || !algorithms.is_empty() || expected_size.is_some() {
+            hasher.finish().await.map_err(Error::HashExhaustion)?;
+        }
+        let size = hasher.bytes_read();
+        if let Some(expected) = expected_size
+            && size != expected
+        {
+            return Err(Error::MismatchedSize {
+                distribution: source.to_string(),
+                expected,
+                actual: size,
+            });
+        }
+        let hashes = hashers
+            .into_iter()
+            .map(HashDigest::from)
+            .collect::<Vec<_>>();
+        validate_archive_hashes(source, hash_policy, existing_hashes, &hashes)?;
+        if let Some(err) = extraction_error {
+            return Err(Error::Extract(source.to_string(), err));
+        }
 
         // Extract the top-level directory.
         let extracted = match uv_extract::strip_component(temp_dir.path()) {
@@ -2900,7 +2931,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             }
         };
 
-        // Persist it to the cache.
+        // All checks passed; the extracted source tree can now be published to the cache.
         fs_err::tokio::create_dir_all(target.parent().expect("Cache entry to have parent"))
             .await
             .map_err(Error::CacheWrite)?;
@@ -2924,7 +2955,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         ext: SourceDistExtension,
         target: &Path,
         algorithms: &[HashAlgorithm],
-        hashes: HashPolicy<'_>,
+        hash_policy: HashPolicy<'_>,
         existing_hashes: &[HashDigest],
     ) -> Result<Vec<HashDigest>, Error> {
         debug!("Unpacking for build: {}", path.display());
@@ -2939,19 +2970,38 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             .await
             .map_err(Error::CacheRead)?;
 
-        let (hashes, _) = extract_archive(
-            reader,
-            source,
-            ext,
-            temp_dir.path(),
-            &ArchivePolicy {
-                algorithms,
-                hashes,
-                existing_hashes,
-                expected_size: None,
-            },
-        )
-        .await?;
+        // Create a hasher for each hash algorithm.
+        let mut hashers = algorithms
+            .iter()
+            .copied()
+            .map(Hasher::from)
+            .collect::<Vec<_>>();
+        let mut hasher = HashReader::new(reader, &mut hashers);
+
+        // Extract into a temporary directory. The source tree is not moved into its cache entry
+        // until extraction and verification both succeed.
+        let verify_hashes = hash_policy.requires_validation() || !existing_hashes.is_empty();
+        let extraction_error =
+            match uv_extract::stream::archive(&mut hasher, ext, temp_dir.path()).await {
+                Ok(_) => None,
+                Err(err) if !verify_hashes => return Err(Error::Extract(source.to_string(), err)),
+                // Check the complete hash first, so a malformed replacement is still reported as a
+                // hash mismatch. If the bytes are trusted, return this extraction error instead.
+                Err(err) => Some(err),
+            };
+
+        // Exhaust the reader to hash the complete archive.
+        if verify_hashes || !algorithms.is_empty() {
+            hasher.finish().await.map_err(Error::HashExhaustion)?;
+        }
+        let hashes = hashers
+            .into_iter()
+            .map(HashDigest::from)
+            .collect::<Vec<_>>();
+        validate_archive_hashes(source, hash_policy, existing_hashes, &hashes)?;
+        if let Some(err) = extraction_error {
+            return Err(Error::Extract(source.to_string(), err));
+        }
 
         // Extract the top-level directory from the archive.
         let extracted = match uv_extract::strip_component(temp_dir.path()) {
@@ -2965,7 +3015,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             }
         };
 
-        // Persist it to the cache.
+        // All checks passed; the extracted source tree can now be published to the cache.
         fs_err::tokio::create_dir_all(target.parent().expect("Cache entry to have parent"))
             .await
             .map_err(Error::CacheWrite)?;
@@ -3774,74 +3824,24 @@ fn read_wheel_metadata(
     Ok(ResolutionMetadata::parse_metadata(&dist_info)?)
 }
 
-/// The checks to perform before accepting a source archive.
-struct ArchivePolicy<'a> {
-    /// Algorithms to compute, including those needed to repair an existing revision.
-    algorithms: &'a [HashAlgorithm],
-    /// The caller's trusted hash policy.
-    hashes: HashPolicy<'a>,
-    /// Every digest from a revision being repaired must remain unchanged.
-    existing_hashes: &'a [HashDigest],
-    expected_size: Option<u64>,
-}
-
-/// Extract a source archive into a temporary directory, validating it before cache publication.
-async fn extract_archive(
-    reader: impl AsyncRead + Unpin,
+/// Validate the caller's trusted hashes and any digests retained by a cache revision being repaired.
+fn validate_archive_hashes(
     source: &BuildableSource<'_>,
-    ext: SourceDistExtension,
-    target: &Path,
-    policy: &ArchivePolicy<'_>,
-) -> Result<(Vec<HashDigest>, u64), Error> {
-    let mut hashers = policy
-        .algorithms
-        .iter()
-        .copied()
-        .map(Hasher::from)
-        .collect::<Vec<_>>();
-    let mut hasher = HashReader::new(reader, &mut hashers);
-
-    // The caller owns the temporary directory and only publishes it after this function succeeds.
-    // When hashes must be verified, finish hashing even if extraction fails so a malformed
-    // replacement is reported as a hash mismatch rather than an extraction error.
-    let verify_hashes = policy.hashes.requires_validation() || !policy.existing_hashes.is_empty();
-    let extraction = match uv_extract::stream::archive(&mut hasher, ext, target)
-        .await
-        .map(|_| ())
-    {
-        Err(err) if !verify_hashes => return Err(Error::Extract(source.to_string(), err)),
-        result => result,
-    };
-    if verify_hashes || !policy.algorithms.is_empty() || policy.expected_size.is_some() {
-        hasher.finish().await.map_err(Error::HashExhaustion)?;
-    }
-
-    let size = hasher.bytes_read();
-    if let Some(expected) = policy.expected_size
-        && size != expected
-    {
-        return Err(Error::MismatchedSize {
-            distribution: source.to_string(),
-            expected,
-            actual: size,
-        });
-    }
-    let hashes = hashers
-        .into_iter()
-        .map(HashDigest::from)
-        .collect::<Vec<_>>();
-    if policy.hashes.requires_validation() && !policy.hashes.matches(&hashes) {
+    policy: HashPolicy<'_>,
+    existing_hashes: &[HashDigest],
+    hashes: &[HashDigest],
+) -> Result<(), Error> {
+    if policy.requires_validation() && !policy.matches(hashes) {
         return Err(Error::hash_mismatch(
             source.to_string(),
-            policy.hashes.digests(),
-            &hashes,
+            policy.digests(),
+            hashes,
         ));
     }
-    for existing in policy.existing_hashes {
+    for existing in existing_hashes {
         if !hashes.contains(existing) {
             return Err(Error::CacheHeal(source.to_string(), existing.algorithm()));
         }
     }
-    extraction.map_err(|err| Error::Extract(source.to_string(), err))?;
-    Ok((hashes, size))
+    Ok(())
 }
