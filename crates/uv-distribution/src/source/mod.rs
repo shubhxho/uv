@@ -17,6 +17,7 @@ use std::sync::Arc;
 use fs_err::tokio as fs;
 use futures::{FutureExt, TryStreamExt};
 use reqwest::{Response, StatusCode};
+use tokio::io::{AsyncRead, AsyncSeekExt, AsyncWriteExt, BufWriter};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 use tracing::{Instrument, debug, info_span, instrument, warn};
 use url::Url;
@@ -35,7 +36,7 @@ use uv_distribution_types::{
     ExtraBuildRequirement, GitDirectorySourceUrl, GitPathSourceUrl, HashPolicy, Hashed, IndexUrl,
     PathSourceUrl, RemoteSource, RequirementSource, RequiresPython, SourceDist, SourceUrl,
 };
-use uv_extract::hash::Hasher;
+use uv_extract::hash::{HashReader, Hasher};
 use uv_fs::{Simplified, rename_with_retry, write_atomic};
 use uv_git::{Fetch, GIT_LFS, GitError, GitHttpSettings, GitResolver};
 use uv_git_types::{GitHubRepository, GitOid, GitUrl};
@@ -984,7 +985,15 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                 let entry = cache_shard.shard(revision.id()).entry(SOURCE);
                 let algorithms = http_hash_algorithms(hashes);
                 let (hashes, size) = self
-                    .download_archive(response, source, ext, entry.path(), &algorithms)
+                    .download_archive(
+                        response,
+                        source,
+                        ext,
+                        entry.path(),
+                        &algorithms,
+                        hashes,
+                        &[],
+                    )
                     .await?;
 
                 Ok(revision
@@ -1352,7 +1361,15 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         let entry = cache_shard.shard(revision.id()).entry(SOURCE);
         let algorithms = hashes.algorithms();
         let hashes = self
-            .persist_archive(&resource.path, resource.ext, entry.path(), &algorithms)
+            .persist_archive(
+                source,
+                &resource.path,
+                resource.ext,
+                entry.path(),
+                &algorithms,
+                hashes,
+                &[],
+            )
             .await?;
 
         // Include the hashes and cache info in the revision.
@@ -1831,7 +1848,15 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         let entry = cache_shard.entry(SOURCE);
         let algorithms = hashes.algorithms();
         let hashes = self
-            .persist_archive(&install_path, resource.ext, entry.path(), &algorithms)
+            .persist_archive(
+                source,
+                &install_path,
+                resource.ext,
+                entry.path(),
+                &algorithms,
+                hashes,
+                &[],
+            )
             .await?;
 
         // Persist the revision.
@@ -2720,13 +2745,16 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         };
 
         let hashes = self
-            .persist_archive(&resource.path, resource.ext, entry.path(), &algorithms)
+            .persist_archive(
+                source,
+                &resource.path,
+                resource.ext,
+                entry.path(),
+                &algorithms,
+                hashes,
+                revision.hashes(),
+            )
             .await?;
-        for existing in revision.hashes() {
-            if !hashes.contains(existing) {
-                return Err(Error::CacheHeal(source.to_string(), existing.algorithm()));
-            }
-        }
         Ok(revision.with_hashes(HashDigests::from(hashes)))
     }
 
@@ -2779,13 +2807,16 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
                 };
 
                 let (hashes, size) = self
-                    .download_archive(response, source, ext, entry.path(), &algorithms)
+                    .download_archive(
+                        response,
+                        source,
+                        ext,
+                        entry.path(),
+                        &algorithms,
+                        hashes,
+                        revision.hashes(),
+                    )
                     .await?;
-                for existing in revision.hashes() {
-                    if !hashes.contains(existing) {
-                        return Err(Error::CacheHeal(source.to_string(), existing.algorithm()));
-                    }
-                }
                 Ok(revision
                     .clone()
                     .with_hashes(HashDigests::from(hashes))
@@ -2821,6 +2852,8 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         ext: SourceDistExtension,
         target: &Path,
         algorithms: &[HashAlgorithm],
+        hashes: HashPolicy<'_>,
+        existing: &[HashDigest],
     ) -> Result<(Vec<HashDigest>, u64), Error> {
         let temp_dir = tempfile::tempdir_in(
             self.build_context
@@ -2834,21 +2867,6 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             .map_err(std::io::Error::other)
             .into_async_read();
 
-        // Create a hasher for each hash algorithm.
-        let mut hashers = algorithms
-            .iter()
-            .copied()
-            .map(Hasher::from)
-            .collect::<Vec<_>>();
-        let mut hasher = uv_extract::hash::HashReader::new(reader.compat(), &mut hashers);
-
-        // Download and unzip the source distribution into a temporary directory.
-        let span = info_span!("download_source_dist", source_dist = %source);
-        uv_extract::stream::archive(&mut hasher, ext, temp_dir.path())
-            .await
-            .map_err(|err| Error::Extract(source.to_string(), err))?;
-        drop(span);
-
         let expected_size = match source {
             BuildableSource::Dist(SourceDist::Registry(dist)) if dist.size_is_authoritative => {
                 dist.size()
@@ -2856,23 +2874,19 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             BuildableSource::Dist(SourceDist::DirectUrl(dist)) => dist.size(),
             _ => None,
         };
-
-        // If necessary, exhaust the reader to compute the hash or validate the archive size.
-        if !algorithms.is_empty() || expected_size.is_some() {
-            hasher.finish().await.map_err(Error::HashExhaustion)?;
-        }
-        if let Some(expected) = expected_size
-            && hasher.bytes_read() != expected
-        {
-            return Err(Error::MismatchedSize {
-                distribution: source.to_string(),
-                expected,
-                actual: hasher.bytes_read(),
-            });
-        }
-
-        let size = hasher.bytes_read();
-        let hashes = hashers.into_iter().map(HashDigest::from).collect();
+        let (hashes, size) = extract_archive(
+            reader.compat(),
+            source,
+            ext,
+            temp_dir.path(),
+            &ArchivePolicy {
+                algorithms,
+                hashes,
+                existing,
+                expected_size,
+            },
+        )
+        .await?;
 
         // Extract the top-level directory.
         let extracted = match uv_extract::strip_component(temp_dir.path()) {
@@ -2905,10 +2919,13 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
     /// Extract a local archive, and store it at the given [`CacheEntry`].
     async fn persist_archive(
         &self,
+        source: &BuildableSource<'_>,
         path: &Path,
         ext: SourceDistExtension,
         target: &Path,
         algorithms: &[HashAlgorithm],
+        hashes: HashPolicy<'_>,
+        existing: &[HashDigest],
     ) -> Result<Vec<HashDigest>, Error> {
         debug!("Unpacking for build: {}", path.display());
 
@@ -2922,25 +2939,19 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             .await
             .map_err(Error::CacheRead)?;
 
-        // Create a hasher for each hash algorithm.
-        let mut hashers = algorithms
-            .iter()
-            .copied()
-            .map(Hasher::from)
-            .collect::<Vec<_>>();
-        let mut hasher = uv_extract::hash::HashReader::new(reader, &mut hashers);
-
-        // Unzip the archive into a temporary directory.
-        uv_extract::stream::archive(&mut hasher, ext, &temp_dir.path())
-            .await
-            .map_err(|err| Error::Extract(temp_dir.path().to_string_lossy().into_owned(), err))?;
-
-        // If necessary, exhaust the reader to compute the hash.
-        if !algorithms.is_empty() {
-            hasher.finish().await.map_err(Error::HashExhaustion)?;
-        }
-
-        let hashes = hashers.into_iter().map(HashDigest::from).collect();
+        let (hashes, _) = extract_archive(
+            reader,
+            source,
+            ext,
+            temp_dir.path(),
+            &ArchivePolicy {
+                algorithms,
+                hashes,
+                existing,
+                expected_size: None,
+            },
+        )
+        .await?;
 
         // Extract the top-level directory from the archive.
         let extracted = match uv_extract::strip_component(temp_dir.path()) {
@@ -3761,4 +3772,85 @@ fn read_wheel_metadata(
     let dist_info = read_archive_metadata(filename, reader)
         .map_err(|err| Error::WheelMetadata(wheel.to_path_buf(), Box::new(err)))?;
     Ok(ResolutionMetadata::parse_metadata(&dist_info)?)
+}
+
+/// The checks to perform before accepting a source archive.
+struct ArchivePolicy<'a> {
+    algorithms: &'a [HashAlgorithm],
+    hashes: HashPolicy<'a>,
+    existing: &'a [HashDigest],
+    expected_size: Option<u64>,
+}
+
+/// Extract a source archive, staging the compressed bytes first when hashes must be verified.
+async fn extract_archive(
+    reader: impl AsyncRead + Unpin,
+    source: &BuildableSource<'_>,
+    ext: SourceDistExtension,
+    target: &Path,
+    policy: &ArchivePolicy<'_>,
+) -> Result<(Vec<HashDigest>, u64), Error> {
+    let mut hashers = policy
+        .algorithms
+        .iter()
+        .copied()
+        .map(Hasher::from)
+        .collect::<Vec<_>>();
+    let mut hasher = HashReader::new(reader, &mut hashers);
+
+    // A rejected archive must never reach the extractor or leave an extracted cache entry.
+    // Keep the ordinary streaming path for downloads without trusted hashes.
+    let archive = if policy.hashes.requires_validation() || !policy.existing.is_empty() {
+        let file = tempfile::tempfile_in(target).map_err(Error::CacheWrite)?;
+        let mut archive =
+            BufWriter::new(fs::File::from_std(fs_err::File::from_parts(file, target)));
+        tokio::io::copy(&mut hasher, &mut archive)
+            .await
+            .map_err(Error::HashExhaustion)?;
+        archive.flush().await.map_err(Error::CacheWrite)?;
+        let mut archive = archive.into_inner();
+        archive.rewind().await.map_err(Error::CacheRead)?;
+        Some(archive)
+    } else {
+        uv_extract::stream::archive(&mut hasher, ext, target)
+            .await
+            .map_err(|err| Error::Extract(source.to_string(), err))?;
+        if !policy.algorithms.is_empty() || policy.expected_size.is_some() {
+            hasher.finish().await.map_err(Error::HashExhaustion)?;
+        }
+        None
+    };
+
+    let size = hasher.bytes_read();
+    if let Some(expected) = policy.expected_size
+        && size != expected
+    {
+        return Err(Error::MismatchedSize {
+            distribution: source.to_string(),
+            expected,
+            actual: size,
+        });
+    }
+    let hashes = hashers
+        .into_iter()
+        .map(HashDigest::from)
+        .collect::<Vec<_>>();
+    if let Some(archive) = archive {
+        if policy.hashes.requires_validation() && !policy.hashes.matches(&hashes) {
+            return Err(Error::hash_mismatch(
+                source.to_string(),
+                policy.hashes.digests(),
+                &hashes,
+            ));
+        }
+        for existing in policy.existing {
+            if !hashes.contains(existing) {
+                return Err(Error::CacheHeal(source.to_string(), existing.algorithm()));
+            }
+        }
+        uv_extract::stream::archive(archive, ext, target)
+            .await
+            .map_err(|err| Error::Extract(source.to_string(), err))?;
+    }
+    Ok((hashes, size))
 }

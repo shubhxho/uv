@@ -1353,11 +1353,30 @@ impl Lock {
         &self.packages
     }
 
-    /// Return the trusted hashes for remote source archives recorded in this lock.
-    pub fn direct_source_hashes(&self) -> Result<FxHashMap<VersionId, Vec<HashDigest>>, LockError> {
+    /// Return the trusted hashes for remote distributions recorded in this lock.
+    pub fn remote_hashes(&self) -> Result<FxHashMap<VersionId, Vec<HashDigest>>, LockError> {
         let mut hashes: FxHashMap<VersionId, Vec<HashDigest>> = FxHashMap::default();
 
         for package in &self.packages {
+            if let Source::Registry(_) = &package.id.source {
+                if let Some(version) = &package.id.version
+                    && let package_hashes = package.hashes()
+                    && !package_hashes.is_empty()
+                {
+                    let digests = hashes
+                        .entry(VersionId::from_registry(
+                            package.id.name.clone(),
+                            version.clone(),
+                        ))
+                        .or_default();
+                    for hash in package_hashes.iter() {
+                        if !digests.contains(hash) {
+                            digests.push(hash.clone());
+                        }
+                    }
+                }
+                continue;
+            }
             let Source::Direct(url, source) = &package.id.source else {
                 continue;
             };
@@ -3210,13 +3229,14 @@ impl Lock {
     ) -> Result<DistributionMetadata, LockError> {
         let HashedDist { dist, hashes } =
             package.to_dist(root, TagPolicy::Preferred(tags), build_options, markers)?;
-        let locked_hashes = if matches!(&package.id.source, Source::Direct(..))
-            && matches!(&dist, Dist::Source(_))
-            && !hashes.is_empty()
-        {
-            Some(HashPolicy::All(hashes.as_slice()))
-        } else {
-            None
+        let locked_hashes = match (&package.id.source, &dist) {
+            (Source::Direct(..), Dist::Source(_)) if !hashes.is_empty() => {
+                Some(HashPolicy::All(hashes.as_slice()))
+            }
+            (Source::Registry(_), Dist::Source(_)) if !hashes.is_empty() => {
+                Some(HashPolicy::Any(hashes.as_slice()))
+            }
+            _ => None,
         };
         let id = dist.distribution_id();
         if let Some(archive) = index

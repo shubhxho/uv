@@ -1,5 +1,5 @@
 use std::fmt::{Display, Formatter};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use uv_cache_key::{CanonicalUrl, RepositoryUrl};
 use uv_git_types::GitUrl;
@@ -107,6 +107,15 @@ impl VersionId {
 
     /// Create a new [`VersionId`] from an archive URL.
     pub fn from_archive(location: DisplaySafeUrl, subdirectory: Option<PathBuf>) -> Self {
+        // Root subdirectories can be represented by `.` or an empty path. Give equivalent URL
+        // spellings the same identity so a trusted archive hash cannot be lost during lowering.
+        let subdirectory = subdirectory
+            .map(|path| {
+                path.components()
+                    .filter(|component| *component != Component::CurDir)
+                    .collect::<PathBuf>()
+            })
+            .filter(|path| !path.as_os_str().is_empty());
         Self::ArchiveUrl {
             location: CanonicalUrl::new(location),
             subdirectory,

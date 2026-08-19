@@ -842,7 +842,7 @@ async fn do_lock(
     let hasher = if matches!(mode, LockMode::Locked(..))
         && let Some(existing_lock) = existing_lock.as_ref()
     {
-        let hashes = existing_lock.direct_source_hashes()?;
+        let hashes = existing_lock.remote_hashes()?;
         if hashes.is_empty() {
             HashStrategy::generate(HashGeneration::Url)
         } else {
