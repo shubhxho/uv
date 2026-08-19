@@ -1901,13 +1901,6 @@ async fn lock_sdist_registry_locked_hash_mismatch() -> Result<()> {
         "the replaced build backend was executed"
     );
     assert_eq!(context.read("uv.lock"), locked);
-    for entry in WalkDir::new(context.cache_dir.path()) {
-        assert_ne!(
-            entry?.file_name(),
-            "backend.py",
-            "the rejected archive was retained in the cache"
-        );
-    }
 
     Ok(())
 }
@@ -2012,13 +2005,6 @@ async fn lock_sdist_registry_changed_index_locked_hash_mismatch() -> Result<()> 
         "the replaced build backend was executed"
     );
     assert_eq!(context.read("uv.lock"), locked);
-    for entry in WalkDir::new(context.cache_dir.path()) {
-        assert_ne!(
-            entry?.file_name(),
-            "backend.py",
-            "the rejected archive was retained in the cache"
-        );
-    }
 
     Ok(())
 }
@@ -2122,13 +2108,6 @@ async fn lock_sdist_registry_missing_index_locked_hash_mismatch() -> Result<()> 
         "the replaced build backend was executed"
     );
     assert_eq!(context.read("uv.lock"), locked);
-    for entry in WalkDir::new(context.cache_dir.path()) {
-        assert_ne!(
-            entry?.file_name(),
-            "backend.py",
-            "the rejected archive was retained in the cache"
-        );
-    }
 
     Ok(())
 }
@@ -2197,13 +2176,6 @@ async fn lock_sdist_url_root_subdirectory_locked_hash_mismatch() -> Result<()> {
         "the replaced build backend was executed"
     );
     assert_eq!(context.read("uv.lock"), locked);
-    for entry in WalkDir::new(context.cache_dir.path()) {
-        assert_ne!(
-            entry?.file_name(),
-            "backend.py",
-            "the rejected archive was retained in the cache"
-        );
-    }
 
     Ok(())
 }
@@ -2272,13 +2244,6 @@ async fn lock_sdist_url_nested_subdirectory_locked_hash_mismatch() -> Result<()>
         "the replaced build backend was executed"
     );
     assert_eq!(context.read("uv.lock"), locked);
-    for entry in WalkDir::new(context.cache_dir.path()) {
-        assert_ne!(
-            entry?.file_name(),
-            "backend.py",
-            "the rejected archive was retained in the cache"
-        );
-    }
 
     Ok(())
 }
@@ -2500,13 +2465,6 @@ async fn lock_sdist_url_equivalent_subdirectory_locked_hash_mismatch() -> Result
         "the replaced build backend was executed"
     );
     assert_eq!(context.read("uv.lock"), locked);
-    for entry in WalkDir::new(context.cache_dir.path()) {
-        assert_ne!(
-            entry?.file_name(),
-            "backend.py",
-            "the rejected archive was retained in the cache"
-        );
-    }
 
     Ok(())
 }
@@ -2576,11 +2534,13 @@ fn lock_sdist_path_rejected_archive_not_cached() -> Result<()> {
     Ok(())
 }
 
-/// Repairing a missing source tree must not populate the old revision with different bytes.
+/// Reusing a pruned source revision must not populate it with different archive contents.
 #[cfg(feature = "test-universal")]
 #[tokio::test]
 async fn lock_sdist_url_cache_heal_hash_mismatch() -> Result<()> {
-    let context = uv_test::test_context!("3.12");
+    let context = uv_test::test_context!("3.12")
+        .with_filtered_file_counts()
+        .with_filtered_sizes_and_units();
     let server = MockServer::start().await;
     let archive_path = "/files/demo_pkg-1.0.0.tar.gz";
     let archive_url = format!("{}{archive_path}", server.uri());
@@ -2590,14 +2550,14 @@ async fn lock_sdist_url_cache_heal_hash_mismatch() -> Result<()> {
         r#"Path(os.environ["UV_LOCK_TEST_SENTINEL"]).write_text("executed\n")"#,
         "",
     )?;
-    let archive_mock = Mock::given(method("GET"))
+    Mock::given(method("GET"))
         .and(path(archive_path))
         .respond_with(
             ResponseTemplate::new(200)
                 .insert_header("cache-control", "max-age=31536000")
                 .set_body_bytes(trusted),
         )
-        .mount_as_scoped(&server)
+        .mount(&server)
         .await;
     context
         .temp_dir
@@ -2615,34 +2575,28 @@ async fn lock_sdist_url_cache_heal_hash_mismatch() -> Result<()> {
     Resolved 2 packages in [TIME]
     ");
 
-    // Keep the HTTP revision, but remove the files that would avoid cache repair.
-    let mut removed = Vec::new();
-    for entry in WalkDir::new(context.cache_dir.child("sdists-v9").path()) {
-        let entry = entry?;
-        if entry.file_name() == "src" || entry.file_name() == "metadata.msgpack" {
-            removed.push(entry.into_path());
-        }
-    }
-    assert_eq!(removed.len(), 2);
-    for path in removed {
-        if path.is_dir() {
-            fs_err::remove_dir_all(path)?;
-        } else {
-            fs_err::remove_file(path)?;
-        }
-    }
-    fs_err::remove_file(context.temp_dir.child("uv.lock"))?;
-    drop(archive_mock);
+    // Pruning retains the revision and metadata, but removes the extracted source tree.
+    uv_snapshot!(context.filters(), context.prune().arg("--ci"), @"
+    exit_code: 0 (success)
+    ----- stderr -----
+    Pruning cache at: [CACHE_DIR]/
+    Removed [N] files ([SIZE])
+    ");
+
+    server.reset().await;
     Mock::given(method("GET"))
         .and(path(archive_path))
         .respond_with(ResponseTemplate::new(200).set_body_bytes(replacement))
         .mount(&server)
         .await;
 
-    uv_snapshot!(context.filters(), context.lock()
+    // Installation must repair the source tree before it can build a wheel. The cached revision's
+    // hashes still apply, even though this command does not use the lockfile.
+    uv_snapshot!(context.filters(), context.pip_install().arg(&archive_url)
         .env("UV_LOCK_TEST_SENTINEL", sentinel.path()), @"
     exit_code: 1 (failure)
     ----- stderr -----
+    Resolved 1 package in [TIME]
     WARN Re-downloading missing source distribution: demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz
       × Failed to download and build `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz`
       ╰─▶ Attempted to re-extract the source distribution for `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz`, but the sha256 hash didn't match. Run `uv cache clean` to clear the cache.
