@@ -1353,7 +1353,7 @@ impl Lock {
         &self.packages
     }
 
-    /// Return trusted registry artifact and direct-source hashes for an existing-lock resolution.
+    /// Return trusted artifact hashes for an existing-lock resolution.
     pub fn resolution_hashes(
         &self,
         root: &Path,
@@ -1371,18 +1371,13 @@ impl Lock {
                         package.hashes(),
                     )
                 }
-                Source::Direct(url, source) => {
-                    let Some(hash) = package.sdist.as_ref().and_then(SourceDist::hash) else {
-                        continue;
-                    };
-                    (
-                        VersionId::from_archive(
-                            url.to_url().map_err(LockErrorKind::InvalidUrl)?,
-                            source.subdirectory.clone().map(Path::into_path_buf),
-                        ),
-                        HashDigests::from(hash.0.clone()),
-                    )
-                }
+                Source::Direct(url, source) => (
+                    VersionId::from_archive(
+                        url.to_url().map_err(LockErrorKind::InvalidUrl)?,
+                        source.subdirectory.clone().map(Path::into_path_buf),
+                    ),
+                    package.hashes(),
+                ),
                 Source::Path(path) => (
                     VersionId::from_path(&absolute_path(root, path)?),
                     package.hashes(),
@@ -8098,6 +8093,45 @@ mod tests {
         assert!(GitSource::from_url(&url).is_ok());
 
         Ok(())
+    }
+
+    #[test]
+    fn resolution_hashes_include_direct_and_local_wheels() {
+        let lock: Lock = toml::from_str(
+            r#"
+version = 1
+revision = 3
+requires-python = ">=3.12"
+
+[[package]]
+name = "remote"
+version = "1.0.0"
+source = { url = "https://example.com/remote-1.0.0-py3-none-any.whl" }
+wheels = [{ filename = "remote-1.0.0-py3-none-any.whl", hash = "sha256:53a42340ae36747fb1471f9b4b7958be1f6e2e5fc234f931aafa3e454fd31dfb" }]
+
+[[package]]
+name = "local"
+version = "1.0.0"
+source = { path = "local-1.0.0-py3-none-any.whl" }
+wheels = [{ filename = "local-1.0.0-py3-none-any.whl", hash = "sha256:53a42340ae36747fb1471f9b4b7958be1f6e2e5fc234f931aafa3e454fd31dfb" }]
+"#,
+        )
+        .expect("valid lock");
+        let root = std::env::current_dir().expect("current directory");
+        let hashes = lock.resolution_hashes(&root).expect("valid source paths");
+        let digest = HashDigest::from_str(
+            "sha256:53a42340ae36747fb1471f9b4b7958be1f6e2e5fc234f931aafa3e454fd31dfb",
+        )
+        .expect("valid digest");
+        let remote = VersionId::from_url(
+            &"https://example.com/remote-1.0.0-py3-none-any.whl"
+                .parse()
+                .expect("valid URL"),
+        );
+        let local = VersionId::from_path(&root.join("local-1.0.0-py3-none-any.whl"));
+        assert_eq!(hashes.len(), 2);
+        assert_eq!(hashes.get(&remote), Some(&vec![digest.clone()]));
+        assert_eq!(hashes.get(&local), Some(&vec![digest]));
     }
 
     #[test]
