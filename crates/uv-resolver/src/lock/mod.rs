@@ -1353,44 +1353,43 @@ impl Lock {
         &self.packages
     }
 
-    /// Return the trusted hashes for remote distributions recorded in this lock.
-    pub fn remote_hashes(&self) -> Result<FxHashMap<VersionId, Vec<HashDigest>>, LockError> {
+    /// Return trusted registry artifact and direct-source hashes for an existing-lock resolution.
+    pub fn resolution_hashes(&self) -> Result<FxHashMap<VersionId, Vec<HashDigest>>, LockError> {
         let mut hashes: FxHashMap<VersionId, Vec<HashDigest>> = FxHashMap::default();
 
         for package in &self.packages {
-            if let Source::Registry(_) = &package.id.source {
-                if let Some(version) = &package.id.version
-                    && let package_hashes = package.hashes()
-                    && !package_hashes.is_empty()
-                {
-                    let digests = hashes
-                        .entry(VersionId::from_registry(
-                            package.id.name.clone(),
-                            version.clone(),
-                        ))
-                        .or_default();
-                    for hash in package_hashes.iter() {
-                        if !digests.contains(hash) {
-                            digests.push(hash.clone());
-                        }
-                    }
+            let (id, package_hashes) = match &package.id.source {
+                Source::Registry(_) => {
+                    let Some(version) = &package.id.version else {
+                        continue;
+                    };
+                    (
+                        VersionId::from_registry(package.id.name.clone(), version.clone()),
+                        package.hashes(),
+                    )
                 }
+                Source::Direct(url, source) => {
+                    let Some(hash) = package.sdist.as_ref().and_then(SourceDist::hash) else {
+                        continue;
+                    };
+                    (
+                        VersionId::from_archive(
+                            url.to_url().map_err(LockErrorKind::InvalidUrl)?,
+                            source.subdirectory.clone().map(Path::into_path_buf),
+                        ),
+                        HashDigests::from(hash.0.clone()),
+                    )
+                }
+                _ => continue,
+            };
+            if package_hashes.is_empty() {
                 continue;
             }
-            let Source::Direct(url, source) = &package.id.source else {
-                continue;
-            };
-            let Some(hash) = package.sdist.as_ref().and_then(SourceDist::hash) else {
-                continue;
-            };
-
-            let id = VersionId::from_archive(
-                url.to_url().map_err(LockErrorKind::InvalidUrl)?,
-                source.subdirectory.clone().map(Path::into_path_buf),
-            );
             let digests = hashes.entry(id).or_default();
-            if !digests.contains(&hash.0) {
-                digests.push(hash.0.clone());
+            for hash in package_hashes {
+                if !digests.contains(&hash) {
+                    digests.push(hash);
+                }
             }
         }
 

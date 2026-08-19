@@ -15,12 +15,17 @@ use uv_pep440::Version;
 use uv_pypi_types::{HashAlgorithm, HashDigest, HashDigests, HashError, ResolverMarkerEnvironment};
 use uv_redacted::DisplaySafeUrl;
 
+/// Hash generation and verification policies for a resolution.
+///
+/// Verification takes precedence for distributions with trusted hashes. The generation policy
+/// applies to the remaining distributions.
 #[derive(Debug, Default, Clone)]
 pub struct HashStrategy {
     generation: Option<HashGeneration>,
     verification: HashVerification,
 }
 
+/// The trusted hashes to enforce when retrieving distributions.
 #[derive(Debug, Default, Clone)]
 pub enum HashVerification {
     /// Hashes do not need to be validated.
@@ -47,7 +52,7 @@ impl HashStrategy {
     }
 
     /// Require a matching trusted hash for every distribution.
-    pub fn require(hashes: Arc<FxHashMap<VersionId, Vec<HashDigest>>>) -> Self {
+    fn require(hashes: Arc<FxHashMap<VersionId, Vec<HashDigest>>>) -> Self {
         Self::default().with_verification(HashVerification::Required(hashes))
     }
 
@@ -70,30 +75,33 @@ impl HashStrategy {
 
     /// Return the [`HashPolicy`] for the given distribution.
     pub fn get<T: DistributionMetadata>(&self, distribution: &T) -> HashPolicy<'_> {
-        self.get_id(&distribution.version_id())
+        self.get_id(|| distribution.version_id())
     }
 
     /// Return the [`HashPolicy`] for the given registry-based package.
     pub fn get_package(&self, name: &PackageName, version: &Version) -> HashPolicy<'_> {
-        self.get_id(&VersionId::from_registry(name.clone(), version.clone()))
+        self.get_id(|| VersionId::from_registry(name.clone(), version.clone()))
     }
 
     /// Return the [`HashPolicy`] for the given direct URL package.
     ///
     /// A direct URL identifies a single concrete artifact, so every provided digest must match.
     pub fn get_url(&self, url: &DisplaySafeUrl) -> HashPolicy<'_> {
-        self.get_id(&VersionId::from_url(url))
+        self.get_id(|| VersionId::from_url(url))
     }
 
-    fn get_id(&self, id: &VersionId) -> HashPolicy<'_> {
+    /// Construct an identity only when verification requires a lookup.
+    fn get_id(&self, id: impl FnOnce() -> VersionId) -> HashPolicy<'_> {
         match &self.verification {
             HashVerification::IfPresent(hashes) => {
-                if let Some(hashes) = hashes.get(id) {
-                    return hash_policy(id, hashes);
+                let id = id();
+                if let Some(hashes) = hashes.get(&id) {
+                    return hash_policy(&id, hashes);
                 }
             }
             HashVerification::Required(hashes) => {
-                return hash_policy(id, hashes.get(id).map(Vec::as_slice).unwrap_or_default());
+                let id = id();
+                return hash_policy(&id, hashes.get(&id).map(Vec::as_slice).unwrap_or_default());
             }
             HashVerification::None => {}
         }
@@ -606,7 +614,12 @@ mod tests {
             strategy.get_url(&url),
             HashPolicy::All(slice::from_ref(&digest))
         );
-        for fragment in ["#subdirectory=.", "#subdirectory=./", "#subdirectory="] {
+        for fragment in [
+            "#subdirectory=.",
+            "#subdirectory=./",
+            "#subdirectory=",
+            "#subdirectory=nested/..",
+        ] {
             let root_url = format!("{url}{fragment}").parse()?;
             assert_eq!(
                 strategy.get_url(&root_url),

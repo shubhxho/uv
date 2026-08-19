@@ -2853,7 +2853,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         target: &Path,
         algorithms: &[HashAlgorithm],
         hashes: HashPolicy<'_>,
-        existing: &[HashDigest],
+        existing_hashes: &[HashDigest],
     ) -> Result<(Vec<HashDigest>, u64), Error> {
         let temp_dir = tempfile::tempdir_in(
             self.build_context
@@ -2882,7 +2882,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             &ArchivePolicy {
                 algorithms,
                 hashes,
-                existing,
+                existing_hashes,
                 expected_size,
             },
         )
@@ -2925,7 +2925,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
         target: &Path,
         algorithms: &[HashAlgorithm],
         hashes: HashPolicy<'_>,
-        existing: &[HashDigest],
+        existing_hashes: &[HashDigest],
     ) -> Result<Vec<HashDigest>, Error> {
         debug!("Unpacking for build: {}", path.display());
 
@@ -2947,7 +2947,7 @@ impl<'a, T: BuildContext> SourceDistributionBuilder<'a, T> {
             &ArchivePolicy {
                 algorithms,
                 hashes,
-                existing,
+                existing_hashes,
                 expected_size: None,
             },
         )
@@ -3776,9 +3776,12 @@ fn read_wheel_metadata(
 
 /// The checks to perform before accepting a source archive.
 struct ArchivePolicy<'a> {
+    /// Algorithms to compute, including those needed to repair an existing revision.
     algorithms: &'a [HashAlgorithm],
+    /// The caller's trusted hash policy.
     hashes: HashPolicy<'a>,
-    existing: &'a [HashDigest],
+    /// Every digest from a revision being repaired must remain unchanged.
+    existing_hashes: &'a [HashDigest],
     expected_size: Option<u64>,
 }
 
@@ -3800,13 +3803,13 @@ async fn extract_archive(
 
     // A rejected archive must never reach the extractor or leave an extracted cache entry.
     // Keep the ordinary streaming path for downloads without trusted hashes.
-    let archive = if policy.hashes.requires_validation() || !policy.existing.is_empty() {
+    let archive = if policy.hashes.requires_validation() || !policy.existing_hashes.is_empty() {
         let file = tempfile::tempfile_in(target).map_err(Error::CacheWrite)?;
         let mut archive =
             BufWriter::new(fs::File::from_std(fs_err::File::from_parts(file, target)));
         tokio::io::copy(&mut hasher, &mut archive)
             .await
-            .map_err(Error::HashExhaustion)?;
+            .map_err(Error::CacheWrite)?;
         archive.flush().await.map_err(Error::CacheWrite)?;
         let mut archive = archive.into_inner();
         archive.rewind().await.map_err(Error::CacheRead)?;
@@ -3843,7 +3846,7 @@ async fn extract_archive(
                 &hashes,
             ));
         }
-        for existing in policy.existing {
+        for existing in policy.existing_hashes {
             if !hashes.contains(existing) {
                 return Err(Error::CacheHeal(source.to_string(), existing.algorithm()));
             }
