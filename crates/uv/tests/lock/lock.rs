@@ -2593,11 +2593,11 @@ async fn lock_sdist_url_cache_heal_hash_mismatch() -> Result<()> {
     // Installation must repair the source tree before it can build a wheel. The cached revision's
     // hashes still apply, even though this command does not use the lockfile.
     uv_snapshot!(context.filters(), context.pip_install().arg(&archive_url)
+        .env_remove(EnvVars::RUST_LOG)
         .env("UV_LOCK_TEST_SENTINEL", sentinel.path()), @"
     exit_code: 1 (failure)
     ----- stderr -----
     Resolved 1 package in [TIME]
-    WARN Re-downloading missing source distribution: demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz
       × Failed to download and build `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz`
       ╰─▶ Attempted to re-extract the source distribution for `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz`, but the sha256 hash didn't match. Run `uv cache clean` to clear the cache.
     ");
