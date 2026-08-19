@@ -2,10 +2,6 @@ use anyhow::Result;
 #[cfg(feature = "test-universal")]
 use assert_cmd::assert::OutputAssertExt;
 use assert_fs::prelude::*;
-#[cfg(feature = "test-universal")]
-use flate2::{Compression, write::GzEncoder};
-#[cfg(feature = "test-universal")]
-use futures::{executor::block_on, io::AllowStdIo};
 use indoc::{formatdoc, indoc};
 #[cfg(feature = "test-universal")]
 use insta::allow_duplicates;
@@ -14,10 +10,6 @@ use insta::assert_snapshot;
 use serde_json::json;
 #[cfg(feature = "test-universal")]
 use sha2::{Digest, Sha256};
-#[cfg(feature = "test-universal")]
-use tar_codec::{ArchiveBuilder as _, EntryMetadata, TarEncoder};
-#[cfg(feature = "test-universal")]
-use tokio_util::compat::FuturesAsyncWriteCompatExt;
 #[cfg(feature = "test-universal")]
 use url::Url;
 #[cfg(feature = "test-universal")]
@@ -31,6 +23,8 @@ use wiremock::{
 use uv_fs::Simplified;
 #[cfg(feature = "test-universal")]
 use uv_static::EnvVars;
+#[cfg(feature = "test-universal")]
+use uv_test::archive::write_tar_gz;
 #[cfg(feature = "test-universal")]
 use uv_test::packse::PackseServer;
 use uv_test::uv_snapshot;
@@ -1525,17 +1519,21 @@ fn locked_source_archive(side_effect: &str, subdirectory: &str) -> Result<Vec<u8
             )
             return dist_info.name
     "#};
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-    let mut archive = TarEncoder::new(AllowStdIo::new(&mut encoder).compat_write()).builder();
-    for (name, contents) in [
-        ("pyproject.toml", pyproject),
-        ("backend.py", backend.as_str()),
-    ] {
-        let path = format!("demo_pkg-1.0.0/{subdirectory}{name}");
-        block_on(archive.add_file(path, contents.as_bytes(), EntryMetadata::default()))?;
-    }
-    block_on(archive.finish())?;
-    Ok(encoder.finish()?)
+    let mut archive = Vec::new();
+    write_tar_gz(
+        &mut archive,
+        &[
+            (
+                &format!("demo_pkg-1.0.0/{subdirectory}pyproject.toml"),
+                pyproject,
+            ),
+            (
+                &format!("demo_pkg-1.0.0/{subdirectory}backend.py"),
+                backend.as_str(),
+            ),
+        ],
+    )?;
+    Ok(archive)
 }
 
 /// Validate a locked source archive before invoking its potentially untrusted build backend.
