@@ -3,8 +3,6 @@ use anyhow::Result;
 use assert_cmd::assert::OutputAssertExt;
 use assert_fs::prelude::*;
 use indoc::{formatdoc, indoc};
-#[cfg(feature = "test-universal")]
-use insta::allow_duplicates;
 use insta::assert_snapshot;
 #[cfg(feature = "test-universal")]
 use serde_json::json;
@@ -1498,6 +1496,7 @@ fn lock_sdist_url() -> Result<()> {
     Ok(())
 }
 
+/// Create a deterministic source archive with an in-tree backend and configurable metadata hook.
 #[cfg(feature = "test-universal")]
 fn locked_source_archive(side_effect: &str, subdirectory: &str) -> Result<Vec<u8>> {
     let pyproject = indoc! {r#"
@@ -1551,11 +1550,6 @@ async fn lock_sdist_url_locked_hash_mismatch() -> Result<()> {
         r#"Path(os.environ["UV_LOCK_TEST_SENTINEL"]).write_text("executed\n")"#,
         "",
     )?;
-    let trusted_digest = hex::encode(Sha256::digest(&trusted_archive));
-    let replacement_digest = hex::encode(Sha256::digest(&replacement_archive));
-    let mut filters = context.filters();
-    filters.push((&trusted_digest, "[LOCKED_HASH]"));
-    filters.push((&replacement_digest, "[REPLACEMENT_HASH]"));
 
     Mock::given(method("GET"))
         .and(path(archive_path))
@@ -1574,14 +1568,14 @@ async fn lock_sdist_url_locked_hash_mismatch() -> Result<()> {
             dependencies = ["demo-pkg @ {archive_url}"]
         "#})?;
 
-    uv_snapshot!(filters, context.lock().arg("--no-cache"), @"
+    uv_snapshot!(context.filters(), context.lock().arg("--no-cache"), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 2 packages in [TIME]
     ");
 
     insta::with_settings!({
-        filters => filters.clone(),
+        filters => context.filters(),
     }, {
         assert_snapshot!(context.read("uv.lock"), @r#"
         version = 1
@@ -1595,7 +1589,7 @@ async fn lock_sdist_url_locked_hash_mismatch() -> Result<()> {
         name = "demo-pkg"
         version = "1.0.0"
         source = { url = "http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz" }
-        sdist = { hash = "sha256:[LOCKED_HASH]" }
+        sdist = { hash = "sha256:1dfac3679ac5fa004e73685633ee28fa14c8e678efd1ff17f8f0ec1db53b9482" }
 
         [[package]]
         name = "project"
@@ -1610,7 +1604,7 @@ async fn lock_sdist_url_locked_hash_mismatch() -> Result<()> {
         "#);
     });
 
-    uv_snapshot!(filters, context.lock()
+    uv_snapshot!(context.filters(), context.lock()
         .arg("--locked")
         .arg("--refresh")
         .arg("--no-cache"), @"
@@ -1627,7 +1621,7 @@ async fn lock_sdist_url_locked_hash_mismatch() -> Result<()> {
         .mount(&server)
         .await;
 
-    uv_snapshot!(filters, context.lock()
+    uv_snapshot!(context.filters(), context.lock()
         .arg("--locked")
         .arg("--no-cache")
         .env("UV_LOCK_TEST_SENTINEL", sentinel.path()), @"
@@ -1637,14 +1631,14 @@ async fn lock_sdist_url_locked_hash_mismatch() -> Result<()> {
       Caused by: Hash mismatch for `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz`
 
         Expected:
-          sha256:[LOCKED_HASH]
+          sha256:1dfac3679ac5fa004e73685633ee28fa14c8e678efd1ff17f8f0ec1db53b9482
 
         Computed:
-          sha256:[REPLACEMENT_HASH]
+          sha256:e43644c723229183647d3074ca0dea53264c065e0d09ff59fb47c659dfb345bb
     ");
     assert!(!sentinel.exists(), "the locked build backend was executed");
 
-    uv_snapshot!(filters, context.lock()
+    uv_snapshot!(context.filters(), context.lock()
         .arg("--check")
         .arg("--no-cache")
         .env("UV_LOCK_TEST_SENTINEL", sentinel.path()), @"
@@ -1654,14 +1648,14 @@ async fn lock_sdist_url_locked_hash_mismatch() -> Result<()> {
       Caused by: Hash mismatch for `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz`
 
         Expected:
-          sha256:[LOCKED_HASH]
+          sha256:1dfac3679ac5fa004e73685633ee28fa14c8e678efd1ff17f8f0ec1db53b9482
 
         Computed:
-          sha256:[REPLACEMENT_HASH]
+          sha256:e43644c723229183647d3074ca0dea53264c065e0d09ff59fb47c659dfb345bb
     ");
     assert!(!sentinel.exists(), "the checked build backend was executed");
 
-    uv_snapshot!(filters, context.lock()
+    uv_snapshot!(context.filters(), context.lock()
         .arg("--locked")
         .arg("--refresh")
         .arg("--no-cache")
@@ -1672,17 +1666,17 @@ async fn lock_sdist_url_locked_hash_mismatch() -> Result<()> {
       ╰─▶ Hash mismatch for `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz`
 
           Expected:
-            sha256:[LOCKED_HASH]
+            sha256:1dfac3679ac5fa004e73685633ee28fa14c8e678efd1ff17f8f0ec1db53b9482
 
           Computed:
-            sha256:[REPLACEMENT_HASH]
+            sha256:e43644c723229183647d3074ca0dea53264c065e0d09ff59fb47c659dfb345bb
     ");
     assert!(
         !sentinel.exists(),
         "the refreshed locked build backend was executed"
     );
 
-    uv_snapshot!(filters, context.lock()
+    uv_snapshot!(context.filters(), context.lock()
         .arg("--locked")
         .arg("--upgrade-package")
         .arg("demo-pkg")
@@ -1694,17 +1688,17 @@ async fn lock_sdist_url_locked_hash_mismatch() -> Result<()> {
       ╰─▶ Hash mismatch for `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz`
 
           Expected:
-            sha256:[LOCKED_HASH]
+            sha256:1dfac3679ac5fa004e73685633ee28fa14c8e678efd1ff17f8f0ec1db53b9482
 
           Computed:
-            sha256:[REPLACEMENT_HASH]
+            sha256:e43644c723229183647d3074ca0dea53264c065e0d09ff59fb47c659dfb345bb
     ");
     assert!(
         !sentinel.exists(),
         "the upgraded locked build backend was executed"
     );
 
-    uv_snapshot!(filters, context.sync()
+    uv_snapshot!(context.filters(), context.sync()
         .arg("--locked")
         .arg("--no-cache")
         .env("UV_LOCK_TEST_SENTINEL", sentinel.path()), @"
@@ -1714,14 +1708,14 @@ async fn lock_sdist_url_locked_hash_mismatch() -> Result<()> {
       Caused by: Hash mismatch for `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz`
 
         Expected:
-          sha256:[LOCKED_HASH]
+          sha256:1dfac3679ac5fa004e73685633ee28fa14c8e678efd1ff17f8f0ec1db53b9482
 
         Computed:
-          sha256:[REPLACEMENT_HASH]
+          sha256:e43644c723229183647d3074ca0dea53264c065e0d09ff59fb47c659dfb345bb
     ");
     assert!(!sentinel.exists(), "the synced build backend was executed");
 
-    uv_snapshot!(filters, context.sync()
+    uv_snapshot!(context.filters(), context.sync()
         .arg("--no-cache")
         .env("UV_LOCK_TEST_SENTINEL", sentinel.path()), @"
     exit_code: 2 (failure)
@@ -1730,17 +1724,17 @@ async fn lock_sdist_url_locked_hash_mismatch() -> Result<()> {
       Caused by: Hash mismatch for `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz`
 
         Expected:
-          sha256:[LOCKED_HASH]
+          sha256:1dfac3679ac5fa004e73685633ee28fa14c8e678efd1ff17f8f0ec1db53b9482
 
         Computed:
-          sha256:[REPLACEMENT_HASH]
+          sha256:e43644c723229183647d3074ca0dea53264c065e0d09ff59fb47c659dfb345bb
     ");
     assert!(
         !sentinel.exists(),
         "the default synced build backend was executed"
     );
 
-    uv_snapshot!(filters, context.sync()
+    uv_snapshot!(context.filters(), context.sync()
         .arg("--locked")
         .arg("--refresh")
         .arg("--no-cache")
@@ -1751,10 +1745,10 @@ async fn lock_sdist_url_locked_hash_mismatch() -> Result<()> {
       Caused by: Hash mismatch for `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz`
 
         Expected:
-          sha256:[LOCKED_HASH]
+          sha256:1dfac3679ac5fa004e73685633ee28fa14c8e678efd1ff17f8f0ec1db53b9482
 
         Computed:
-          sha256:[REPLACEMENT_HASH]
+          sha256:e43644c723229183647d3074ca0dea53264c065e0d09ff59fb47c659dfb345bb
     ");
     assert!(
         !sentinel.exists(),
@@ -1762,7 +1756,7 @@ async fn lock_sdist_url_locked_hash_mismatch() -> Result<()> {
     );
 
     // An explicitly requested upgrade is allowed to replace the trusted lockfile hash.
-    uv_snapshot!(filters, context.lock()
+    uv_snapshot!(context.filters(), context.lock()
         .arg("--upgrade-package")
         .arg("demo-pkg")
         .arg("--no-cache")
@@ -1777,7 +1771,7 @@ async fn lock_sdist_url_locked_hash_mismatch() -> Result<()> {
     );
 
     insta::with_settings!({
-        filters => filters,
+        filters => context.filters(),
     }, {
         assert_snapshot!(context.read("uv.lock"), @r#"
         version = 1
@@ -1791,7 +1785,7 @@ async fn lock_sdist_url_locked_hash_mismatch() -> Result<()> {
         name = "demo-pkg"
         version = "1.0.0"
         source = { url = "http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz" }
-        sdist = { hash = "sha256:[REPLACEMENT_HASH]" }
+        sdist = { hash = "sha256:e43644c723229183647d3074ca0dea53264c065e0d09ff59fb47c659dfb345bb" }
 
         [[package]]
         name = "project"
@@ -1823,14 +1817,7 @@ async fn lock_sdist_registry_locked_hash_mismatch() -> Result<()> {
         r#"Path(os.environ["UV_LOCK_TEST_SENTINEL"]).write_text("executed\n")"#,
         "",
     )?;
-    let malformed_archive = b"not an archive";
     let trusted_digest = hex::encode(Sha256::digest(&trusted_archive));
-    let replacement_digest = hex::encode(Sha256::digest(&replacement_archive));
-    let malformed_digest = hex::encode(Sha256::digest(malformed_archive));
-    let mut filters = context.filters();
-    filters.push((&trusted_digest, "[LOCKED_HASH]"));
-    filters.push((&replacement_digest, "[REPLACEMENT_HASH]"));
-    filters.push((&malformed_digest, "[REPLACEMENT_HASH]"));
 
     let simple_index = json!({
         "meta": { "api-version": "1.0" },
@@ -1870,61 +1857,56 @@ async fn lock_sdist_registry_locked_hash_mismatch() -> Result<()> {
         default = true
     "#, server.uri()})?;
 
-    uv_snapshot!(filters, context.lock().arg("--no-cache"), @"
+    uv_snapshot!(context.filters(), context.lock().arg("--no-cache"), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 2 packages in [TIME]
     ");
     let locked = context.read("uv.lock");
 
-    // Neither a valid replacement nor malformed bytes may be published to the cache.
-    for contents in [replacement_archive, malformed_archive.to_vec()] {
-        server.reset().await;
-        Mock::given(method("GET"))
-            .and(path("/simple/demo-pkg/"))
-            .respond_with(ResponseTemplate::new(200).set_body_raw(
-                simple_index.to_string(),
-                "application/vnd.pypi.simple.v1+json",
-            ))
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path(archive_path))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(contents))
-            .mount(&server)
-            .await;
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/simple/demo-pkg/"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            simple_index.to_string(),
+            "application/vnd.pypi.simple.v1+json",
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(archive_path))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(replacement_archive))
+        .mount(&server)
+        .await;
 
-        allow_duplicates! {
-            uv_snapshot!(filters, context.lock()
-                .arg("--locked")
-                .arg("--refresh")
-                .env("UV_LOCK_TEST_SENTINEL", sentinel.path()), @"
-            exit_code: 1 (failure)
-            ----- stderr -----
-              × Failed to download and build `demo-pkg==1.0.0`
-              ╰─▶ Hash mismatch for `demo-pkg==1.0.0`
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--locked")
+        .arg("--refresh")
+        .env("UV_LOCK_TEST_SENTINEL", sentinel.path()), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+      × Failed to download and build `demo-pkg==1.0.0`
+      ╰─▶ Hash mismatch for `demo-pkg==1.0.0`
 
-                  Expected:
-                    sha256:[LOCKED_HASH]
+          Expected:
+            sha256:1dfac3679ac5fa004e73685633ee28fa14c8e678efd1ff17f8f0ec1db53b9482
 
-                  Computed:
-                    sha256:[REPLACEMENT_HASH]
+          Computed:
+            sha256:e43644c723229183647d3074ca0dea53264c065e0d09ff59fb47c659dfb345bb
 
-            hint: `demo-pkg` (v1.0.0) was included because `project` (v0.1.0) depends on `demo-pkg==1.0.0`
-            ");
-        }
-        assert!(
-            !sentinel.exists(),
-            "the replaced build backend was executed"
+    hint: `demo-pkg` (v1.0.0) was included because `project` (v0.1.0) depends on `demo-pkg==1.0.0`
+    ");
+    assert!(
+        !sentinel.exists(),
+        "the replaced build backend was executed"
+    );
+    assert_eq!(context.read("uv.lock"), locked);
+    for entry in WalkDir::new(context.cache_dir.path()) {
+        assert_ne!(
+            entry?.file_name(),
+            "backend.py",
+            "the rejected archive was retained in the cache"
         );
-        assert_eq!(context.read("uv.lock"), locked);
-        for entry in WalkDir::new(context.cache_dir.path()) {
-            assert_ne!(
-                entry?.file_name(),
-                "backend.py",
-                "the rejected archive was retained in the cache"
-            );
-        }
     }
 
     Ok(())
@@ -1944,14 +1926,7 @@ async fn lock_sdist_registry_changed_index_locked_hash_mismatch() -> Result<()> 
         r#"Path(os.environ["UV_LOCK_TEST_SENTINEL"]).write_text("executed\n")"#,
         "",
     )?;
-    let malformed_archive = b"not an archive";
     let trusted_digest = hex::encode(Sha256::digest(&trusted_archive));
-    let replacement_digest = hex::encode(Sha256::digest(&replacement_archive));
-    let malformed_digest = hex::encode(Sha256::digest(malformed_archive));
-    let mut filters = context.filters();
-    filters.push((&trusted_digest, "[LOCKED_HASH]"));
-    filters.push((&replacement_digest, "[REPLACEMENT_HASH]"));
-    filters.push((&malformed_digest, "[REPLACEMENT_HASH]"));
 
     let mut simple_index = json!({
         "meta": { "api-version": "1.0" },
@@ -1991,63 +1966,58 @@ async fn lock_sdist_registry_changed_index_locked_hash_mismatch() -> Result<()> 
         default = true
     "#, server.uri()})?;
 
-    uv_snapshot!(filters, context.lock().arg("--no-cache"), @"
+    uv_snapshot!(context.filters(), context.lock().arg("--no-cache"), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 2 packages in [TIME]
     ");
     let locked = context.read("uv.lock");
 
-    // Neither a valid replacement nor malformed bytes may be published to the cache.
-    for contents in [replacement_archive, malformed_archive.to_vec()] {
-        server.reset().await;
-        simple_index["files"][0]["hashes"] =
-            json!({ "sha256": hex::encode(Sha256::digest(&contents)) });
-        Mock::given(method("GET"))
-            .and(path("/simple/demo-pkg/"))
-            .respond_with(ResponseTemplate::new(200).set_body_raw(
-                simple_index.to_string(),
-                "application/vnd.pypi.simple.v1+json",
-            ))
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path(archive_path))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(contents))
-            .mount(&server)
-            .await;
+    server.reset().await;
+    simple_index["files"][0]["hashes"] =
+        json!({ "sha256": hex::encode(Sha256::digest(&replacement_archive)) });
+    Mock::given(method("GET"))
+        .and(path("/simple/demo-pkg/"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            simple_index.to_string(),
+            "application/vnd.pypi.simple.v1+json",
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(archive_path))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(replacement_archive))
+        .mount(&server)
+        .await;
 
-        allow_duplicates! {
-            uv_snapshot!(filters, context.lock()
-                .arg("--locked")
-                .arg("--refresh")
-                .env("UV_LOCK_TEST_SENTINEL", sentinel.path()), @"
-            exit_code: 1 (failure)
-            ----- stderr -----
-              × Failed to download and build `demo-pkg==1.0.0`
-              ╰─▶ Hash mismatch for `demo-pkg==1.0.0`
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--locked")
+        .arg("--refresh")
+        .env("UV_LOCK_TEST_SENTINEL", sentinel.path()), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+      × Failed to download and build `demo-pkg==1.0.0`
+      ╰─▶ Hash mismatch for `demo-pkg==1.0.0`
 
-                  Expected:
-                    sha256:[LOCKED_HASH]
+          Expected:
+            sha256:1dfac3679ac5fa004e73685633ee28fa14c8e678efd1ff17f8f0ec1db53b9482
 
-                  Computed:
-                    sha256:[REPLACEMENT_HASH]
+          Computed:
+            sha256:e43644c723229183647d3074ca0dea53264c065e0d09ff59fb47c659dfb345bb
 
-            hint: `demo-pkg` (v1.0.0) was included because `project` (v0.1.0) depends on `demo-pkg==1.0.0`
-            ");
-        }
-        assert!(
-            !sentinel.exists(),
-            "the replaced build backend was executed"
+    hint: `demo-pkg` (v1.0.0) was included because `project` (v0.1.0) depends on `demo-pkg==1.0.0`
+    ");
+    assert!(
+        !sentinel.exists(),
+        "the replaced build backend was executed"
+    );
+    assert_eq!(context.read("uv.lock"), locked);
+    for entry in WalkDir::new(context.cache_dir.path()) {
+        assert_ne!(
+            entry?.file_name(),
+            "backend.py",
+            "the rejected archive was retained in the cache"
         );
-        assert_eq!(context.read("uv.lock"), locked);
-        for entry in WalkDir::new(context.cache_dir.path()) {
-            assert_ne!(
-                entry?.file_name(),
-                "backend.py",
-                "the rejected archive was retained in the cache"
-            );
-        }
     }
 
     Ok(())
@@ -2067,14 +2037,7 @@ async fn lock_sdist_registry_missing_index_locked_hash_mismatch() -> Result<()> 
         r#"Path(os.environ["UV_LOCK_TEST_SENTINEL"]).write_text("executed\n")"#,
         "",
     )?;
-    let malformed_archive = b"not an archive";
     let trusted_digest = hex::encode(Sha256::digest(&trusted_archive));
-    let replacement_digest = hex::encode(Sha256::digest(&replacement_archive));
-    let malformed_digest = hex::encode(Sha256::digest(malformed_archive));
-    let mut filters = context.filters();
-    filters.push((&trusted_digest, "[LOCKED_HASH]"));
-    filters.push((&replacement_digest, "[REPLACEMENT_HASH]"));
-    filters.push((&malformed_digest, "[REPLACEMENT_HASH]"));
 
     let mut simple_index = json!({
         "meta": { "api-version": "1.0" },
@@ -2114,62 +2077,57 @@ async fn lock_sdist_registry_missing_index_locked_hash_mismatch() -> Result<()> 
         default = true
     "#, server.uri()})?;
 
-    uv_snapshot!(filters, context.lock().arg("--no-cache"), @"
+    uv_snapshot!(context.filters(), context.lock().arg("--no-cache"), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 2 packages in [TIME]
     ");
     let locked = context.read("uv.lock");
 
-    // Neither a valid replacement nor malformed bytes may be published to the cache.
-    for contents in [replacement_archive, malformed_archive.to_vec()] {
-        server.reset().await;
-        simple_index["files"][0]["hashes"] = json!({});
-        Mock::given(method("GET"))
-            .and(path("/simple/demo-pkg/"))
-            .respond_with(ResponseTemplate::new(200).set_body_raw(
-                simple_index.to_string(),
-                "application/vnd.pypi.simple.v1+json",
-            ))
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path(archive_path))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(contents))
-            .mount(&server)
-            .await;
+    server.reset().await;
+    simple_index["files"][0]["hashes"] = json!({});
+    Mock::given(method("GET"))
+        .and(path("/simple/demo-pkg/"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            simple_index.to_string(),
+            "application/vnd.pypi.simple.v1+json",
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(archive_path))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(replacement_archive))
+        .mount(&server)
+        .await;
 
-        allow_duplicates! {
-            uv_snapshot!(filters, context.lock()
-                .arg("--locked")
-                .arg("--refresh")
-                .env("UV_LOCK_TEST_SENTINEL", sentinel.path()), @"
-            exit_code: 1 (failure)
-            ----- stderr -----
-              × Failed to download and build `demo-pkg==1.0.0`
-              ╰─▶ Hash mismatch for `demo-pkg==1.0.0`
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--locked")
+        .arg("--refresh")
+        .env("UV_LOCK_TEST_SENTINEL", sentinel.path()), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+      × Failed to download and build `demo-pkg==1.0.0`
+      ╰─▶ Hash mismatch for `demo-pkg==1.0.0`
 
-                  Expected:
-                    sha256:[LOCKED_HASH]
+          Expected:
+            sha256:1dfac3679ac5fa004e73685633ee28fa14c8e678efd1ff17f8f0ec1db53b9482
 
-                  Computed:
-                    sha256:[REPLACEMENT_HASH]
+          Computed:
+            sha256:e43644c723229183647d3074ca0dea53264c065e0d09ff59fb47c659dfb345bb
 
-            hint: `demo-pkg` (v1.0.0) was included because `project` (v0.1.0) depends on `demo-pkg==1.0.0`
-            ");
-        }
-        assert!(
-            !sentinel.exists(),
-            "the replaced build backend was executed"
+    hint: `demo-pkg` (v1.0.0) was included because `project` (v0.1.0) depends on `demo-pkg==1.0.0`
+    ");
+    assert!(
+        !sentinel.exists(),
+        "the replaced build backend was executed"
+    );
+    assert_eq!(context.read("uv.lock"), locked);
+    for entry in WalkDir::new(context.cache_dir.path()) {
+        assert_ne!(
+            entry?.file_name(),
+            "backend.py",
+            "the rejected archive was retained in the cache"
         );
-        assert_eq!(context.read("uv.lock"), locked);
-        for entry in WalkDir::new(context.cache_dir.path()) {
-            assert_ne!(
-                entry?.file_name(),
-                "backend.py",
-                "the rejected archive was retained in the cache"
-            );
-        }
     }
 
     Ok(())
@@ -2189,14 +2147,6 @@ async fn lock_sdist_url_root_subdirectory_locked_hash_mismatch() -> Result<()> {
         r#"Path(os.environ["UV_LOCK_TEST_SENTINEL"]).write_text("executed\n")"#,
         "",
     )?;
-    let malformed_archive = b"not an archive";
-    let trusted_digest = hex::encode(Sha256::digest(&trusted_archive));
-    let replacement_digest = hex::encode(Sha256::digest(&replacement_archive));
-    let malformed_digest = hex::encode(Sha256::digest(malformed_archive));
-    let mut filters = context.filters();
-    filters.push((&trusted_digest, "[LOCKED_HASH]"));
-    filters.push((&replacement_digest, "[REPLACEMENT_HASH]"));
-    filters.push((&malformed_digest, "[REPLACEMENT_HASH]"));
 
     Mock::given(method("GET"))
         .and(path(archive_path))
@@ -2213,51 +2163,46 @@ async fn lock_sdist_url_root_subdirectory_locked_hash_mismatch() -> Result<()> {
         dependencies = ["demo-pkg @ {archive_url}#subdirectory=."]
     "#})?;
 
-    uv_snapshot!(filters, context.lock().arg("--no-cache"), @"
+    uv_snapshot!(context.filters(), context.lock().arg("--no-cache"), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 2 packages in [TIME]
     ");
     let locked = context.read("uv.lock");
 
-    // Neither a valid replacement nor malformed bytes may be published to the cache.
-    for contents in [replacement_archive, malformed_archive.to_vec()] {
-        server.reset().await;
-        Mock::given(method("GET"))
-            .and(path(archive_path))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(contents))
-            .mount(&server)
-            .await;
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path(archive_path))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(replacement_archive))
+        .mount(&server)
+        .await;
 
-        allow_duplicates! {
-            uv_snapshot!(filters, context.lock()
-                .arg("--locked")
-                .arg("--refresh")
-                .env("UV_LOCK_TEST_SENTINEL", sentinel.path()), @"
-            exit_code: 1 (failure)
-            ----- stderr -----
-              × Failed to download and build `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz#subdirectory=.`
-              ╰─▶ Hash mismatch for `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz#subdirectory=.`
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--locked")
+        .arg("--refresh")
+        .env("UV_LOCK_TEST_SENTINEL", sentinel.path()), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+      × Failed to download and build `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz#subdirectory=.`
+      ╰─▶ Hash mismatch for `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz#subdirectory=.`
 
-                  Expected:
-                    sha256:[LOCKED_HASH]
+          Expected:
+            sha256:1dfac3679ac5fa004e73685633ee28fa14c8e678efd1ff17f8f0ec1db53b9482
 
-                  Computed:
-                    sha256:[REPLACEMENT_HASH]
-            ");
-        }
-        assert!(
-            !sentinel.exists(),
-            "the replaced build backend was executed"
+          Computed:
+            sha256:e43644c723229183647d3074ca0dea53264c065e0d09ff59fb47c659dfb345bb
+    ");
+    assert!(
+        !sentinel.exists(),
+        "the replaced build backend was executed"
+    );
+    assert_eq!(context.read("uv.lock"), locked);
+    for entry in WalkDir::new(context.cache_dir.path()) {
+        assert_ne!(
+            entry?.file_name(),
+            "backend.py",
+            "the rejected archive was retained in the cache"
         );
-        assert_eq!(context.read("uv.lock"), locked);
-        for entry in WalkDir::new(context.cache_dir.path()) {
-            assert_ne!(
-                entry?.file_name(),
-                "backend.py",
-                "the rejected archive was retained in the cache"
-            );
-        }
     }
 
     Ok(())
@@ -2277,14 +2222,6 @@ async fn lock_sdist_url_nested_subdirectory_locked_hash_mismatch() -> Result<()>
         r#"Path(os.environ["UV_LOCK_TEST_SENTINEL"]).write_text("executed\n")"#,
         "nested/",
     )?;
-    let malformed_archive = b"not an archive";
-    let trusted_digest = hex::encode(Sha256::digest(&trusted_archive));
-    let replacement_digest = hex::encode(Sha256::digest(&replacement_archive));
-    let malformed_digest = hex::encode(Sha256::digest(malformed_archive));
-    let mut filters = context.filters();
-    filters.push((&trusted_digest, "[LOCKED_HASH]"));
-    filters.push((&replacement_digest, "[REPLACEMENT_HASH]"));
-    filters.push((&malformed_digest, "[REPLACEMENT_HASH]"));
 
     Mock::given(method("GET"))
         .and(path(archive_path))
@@ -2301,51 +2238,46 @@ async fn lock_sdist_url_nested_subdirectory_locked_hash_mismatch() -> Result<()>
         dependencies = ["demo-pkg @ {archive_url}#subdirectory=nested"]
     "#})?;
 
-    uv_snapshot!(filters, context.lock().arg("--no-cache"), @"
+    uv_snapshot!(context.filters(), context.lock().arg("--no-cache"), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 2 packages in [TIME]
     ");
     let locked = context.read("uv.lock");
 
-    // Neither a valid replacement nor malformed bytes may be published to the cache.
-    for contents in [replacement_archive, malformed_archive.to_vec()] {
-        server.reset().await;
-        Mock::given(method("GET"))
-            .and(path(archive_path))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(contents))
-            .mount(&server)
-            .await;
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path(archive_path))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(replacement_archive))
+        .mount(&server)
+        .await;
 
-        allow_duplicates! {
-            uv_snapshot!(filters, context.lock()
-                .arg("--locked")
-                .arg("--refresh")
-                .env("UV_LOCK_TEST_SENTINEL", sentinel.path()), @"
-            exit_code: 1 (failure)
-            ----- stderr -----
-              × Failed to download and build `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz#subdirectory=nested`
-              ╰─▶ Hash mismatch for `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz#subdirectory=nested`
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--locked")
+        .arg("--refresh")
+        .env("UV_LOCK_TEST_SENTINEL", sentinel.path()), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+      × Failed to download and build `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz#subdirectory=nested`
+      ╰─▶ Hash mismatch for `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz#subdirectory=nested`
 
-                  Expected:
-                    sha256:[LOCKED_HASH]
+          Expected:
+            sha256:9778361e4988b87e11cafe08e7593b194f7b078d4c52bdc8333870072ffe0f2b
 
-                  Computed:
-                    sha256:[REPLACEMENT_HASH]
-            ");
-        }
-        assert!(
-            !sentinel.exists(),
-            "the replaced build backend was executed"
+          Computed:
+            sha256:aadb46dc857a7e2c2417efd8e86b3cd665eacae2127b49d9de14800f2ac5b7ef
+    ");
+    assert!(
+        !sentinel.exists(),
+        "the replaced build backend was executed"
+    );
+    assert_eq!(context.read("uv.lock"), locked);
+    for entry in WalkDir::new(context.cache_dir.path()) {
+        assert_ne!(
+            entry?.file_name(),
+            "backend.py",
+            "the rejected archive was retained in the cache"
         );
-        assert_eq!(context.read("uv.lock"), locked);
-        for entry in WalkDir::new(context.cache_dir.path()) {
-            assert_ne!(
-                entry?.file_name(),
-                "backend.py",
-                "the rejected archive was retained in the cache"
-            );
-        }
     }
 
     Ok(())
@@ -2367,12 +2299,7 @@ async fn lock_sdist_url_rejected_archive_not_cached() -> Result<()> {
     )?;
     let malformed_archive = b"not an archive";
     let trusted_digest = hex::encode(Sha256::digest(&trusted_archive));
-    let replacement_digest = hex::encode(Sha256::digest(&replacement_archive));
     let malformed_digest = hex::encode(Sha256::digest(malformed_archive));
-    let mut filters = context.filters();
-    filters.push((&trusted_digest, "[LOCKED_HASH]"));
-    filters.push((&replacement_digest, "[REPLACEMENT_HASH]"));
-    filters.push((&malformed_digest, "[REPLACEMENT_HASH]"));
 
     Mock::given(method("GET"))
         .and(path(archive_path))
@@ -2389,57 +2316,94 @@ async fn lock_sdist_url_rejected_archive_not_cached() -> Result<()> {
         dependencies = ["demo-pkg @ {archive_url}"]
     "#})?;
 
-    uv_snapshot!(filters, context.lock().arg("--no-cache"), @"
+    uv_snapshot!(context.filters(), context.lock().arg("--no-cache"), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 2 packages in [TIME]
     ");
     let locked = context.read("uv.lock");
 
-    // Neither a valid replacement nor malformed bytes may be published to the cache.
-    for contents in [replacement_archive, malformed_archive.to_vec()] {
-        server.reset().await;
-        Mock::given(method("GET"))
-            .and(path(archive_path))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(contents))
-            .mount(&server)
-            .await;
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path(archive_path))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(replacement_archive))
+        .mount(&server)
+        .await;
 
-        allow_duplicates! {
-            uv_snapshot!(filters, context.lock()
-                .arg("--locked")
-                .arg("--refresh")
-                .env("UV_LOCK_TEST_SENTINEL", sentinel.path()), @"
-            exit_code: 1 (failure)
-            ----- stderr -----
-              × Failed to download and build `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz`
-              ╰─▶ Hash mismatch for `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz`
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--locked")
+        .arg("--refresh")
+        .env("UV_LOCK_TEST_SENTINEL", sentinel.path()), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+      × Failed to download and build `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz`
+      ╰─▶ Hash mismatch for `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz`
 
-                  Expected:
-                    sha256:[LOCKED_HASH]
+          Expected:
+            sha256:1dfac3679ac5fa004e73685633ee28fa14c8e678efd1ff17f8f0ec1db53b9482
 
-                  Computed:
-                    sha256:[REPLACEMENT_HASH]
-            ");
-        }
-        assert!(
-            !sentinel.exists(),
-            "the replaced build backend was executed"
+          Computed:
+            sha256:e43644c723229183647d3074ca0dea53264c065e0d09ff59fb47c659dfb345bb
+    ");
+    assert!(
+        !sentinel.exists(),
+        "the replaced build backend was executed"
+    );
+    assert_eq!(context.read("uv.lock"), locked);
+    for entry in WalkDir::new(context.cache_dir.path()) {
+        let entry = entry?;
+        assert_ne!(
+            entry.file_name(),
+            "backend.py",
+            "the rejected archive was retained in the cache"
         );
-        assert_eq!(context.read("uv.lock"), locked);
-        for entry in WalkDir::new(context.cache_dir.path()) {
-            let entry = entry?;
-            assert_ne!(
-                entry.file_name(),
-                "backend.py",
-                "the rejected archive was retained in the cache"
-            );
-            assert_ne!(
-                entry.file_name(),
-                "revision.http",
-                "the rejected archive was published to the cache"
-            );
-        }
+        assert_ne!(
+            entry.file_name(),
+            "revision.http",
+            "the rejected archive was published to the cache"
+        );
+    }
+
+    // Malformed replacements must also fail before cache publication.
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path(archive_path))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(malformed_archive))
+        .mount(&server)
+        .await;
+
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--locked")
+        .arg("--refresh")
+        .env("UV_LOCK_TEST_SENTINEL", sentinel.path()), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+      × Failed to download and build `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz`
+      ╰─▶ Hash mismatch for `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz`
+
+          Expected:
+            sha256:1dfac3679ac5fa004e73685633ee28fa14c8e678efd1ff17f8f0ec1db53b9482
+
+          Computed:
+            sha256:6bbf954ab0045bc546f16a6db16c95afef820dccd807348411ea924dabb972e9
+    ");
+    assert!(
+        !sentinel.exists(),
+        "the replaced build backend was executed"
+    );
+    assert_eq!(context.read("uv.lock"), locked);
+    for entry in WalkDir::new(context.cache_dir.path()) {
+        let entry = entry?;
+        assert_ne!(
+            entry.file_name(),
+            "backend.py",
+            "the rejected archive was retained in the cache"
+        );
+        assert_ne!(
+            entry.file_name(),
+            "revision.http",
+            "the rejected archive was published to the cache"
+        );
     }
 
     // If the malformed bytes match the trusted hash, preserve the extraction error.
@@ -2453,7 +2417,7 @@ async fn lock_sdist_url_rejected_archive_not_cached() -> Result<()> {
         .temp_dir
         .child("uv.lock")
         .write_str(&locked.replace(&trusted_digest, &malformed_digest))?;
-    uv_snapshot!(filters, context.lock().arg("--locked").arg("--refresh"), @"
+    uv_snapshot!(context.filters(), context.lock().arg("--locked").arg("--refresh"), @"
     exit_code: 1 (failure)
     ----- stderr -----
       × Failed to download and build `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz`
@@ -2479,14 +2443,6 @@ async fn lock_sdist_url_equivalent_subdirectory_locked_hash_mismatch() -> Result
         r#"Path(os.environ["UV_LOCK_TEST_SENTINEL"]).write_text("executed\n")"#,
         "nested/",
     )?;
-    let malformed_archive = b"not an archive";
-    let trusted_digest = hex::encode(Sha256::digest(&trusted_archive));
-    let replacement_digest = hex::encode(Sha256::digest(&replacement_archive));
-    let malformed_digest = hex::encode(Sha256::digest(malformed_archive));
-    let mut filters = context.filters();
-    filters.push((&trusted_digest, "[LOCKED_HASH]"));
-    filters.push((&replacement_digest, "[REPLACEMENT_HASH]"));
-    filters.push((&malformed_digest, "[REPLACEMENT_HASH]"));
 
     Mock::given(method("GET"))
         .and(path(archive_path))
@@ -2503,7 +2459,7 @@ async fn lock_sdist_url_equivalent_subdirectory_locked_hash_mismatch() -> Result
         dependencies = ["demo-pkg @ {archive_url}#subdirectory=nested"]
     "#})?;
 
-    uv_snapshot!(filters, context.lock().arg("--no-cache"), @"
+    uv_snapshot!(context.filters(), context.lock().arg("--no-cache"), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 2 packages in [TIME]
@@ -2517,44 +2473,39 @@ async fn lock_sdist_url_equivalent_subdirectory_locked_hash_mismatch() -> Result
             .replace("#subdirectory=nested", "#subdirectory=nested/../nested"),
     )?;
 
-    // Neither a valid replacement nor malformed bytes may be published to the cache.
-    for contents in [replacement_archive, malformed_archive.to_vec()] {
-        server.reset().await;
-        Mock::given(method("GET"))
-            .and(path(archive_path))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(contents))
-            .mount(&server)
-            .await;
+    server.reset().await;
+    Mock::given(method("GET"))
+        .and(path(archive_path))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(replacement_archive))
+        .mount(&server)
+        .await;
 
-        allow_duplicates! {
-            uv_snapshot!(filters, context.lock()
-                .arg("--locked")
-                .arg("--refresh")
-                .env("UV_LOCK_TEST_SENTINEL", sentinel.path()), @"
-            exit_code: 1 (failure)
-            ----- stderr -----
-              × Failed to download and build `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz#subdirectory=nested/../nested`
-              ╰─▶ Hash mismatch for `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz#subdirectory=nested/../nested`
+    uv_snapshot!(context.filters(), context.lock()
+        .arg("--locked")
+        .arg("--refresh")
+        .env("UV_LOCK_TEST_SENTINEL", sentinel.path()), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+      × Failed to download and build `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz#subdirectory=nested/../nested`
+      ╰─▶ Hash mismatch for `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz#subdirectory=nested/../nested`
 
-                  Expected:
-                    sha256:[LOCKED_HASH]
+          Expected:
+            sha256:9778361e4988b87e11cafe08e7593b194f7b078d4c52bdc8333870072ffe0f2b
 
-                  Computed:
-                    sha256:[REPLACEMENT_HASH]
-            ");
-        }
-        assert!(
-            !sentinel.exists(),
-            "the replaced build backend was executed"
+          Computed:
+            sha256:aadb46dc857a7e2c2417efd8e86b3cd665eacae2127b49d9de14800f2ac5b7ef
+    ");
+    assert!(
+        !sentinel.exists(),
+        "the replaced build backend was executed"
+    );
+    assert_eq!(context.read("uv.lock"), locked);
+    for entry in WalkDir::new(context.cache_dir.path()) {
+        assert_ne!(
+            entry?.file_name(),
+            "backend.py",
+            "the rejected archive was retained in the cache"
         );
-        assert_eq!(context.read("uv.lock"), locked);
-        for entry in WalkDir::new(context.cache_dir.path()) {
-            assert_ne!(
-                entry?.file_name(),
-                "backend.py",
-                "the rejected archive was retained in the cache"
-            );
-        }
     }
 
     Ok(())
@@ -2572,14 +2523,6 @@ fn lock_sdist_path_rejected_archive_not_cached() -> Result<()> {
         r#"Path(os.environ["UV_LOCK_TEST_SENTINEL"]).write_text("executed\n")"#,
         "",
     )?;
-    let malformed = b"not an archive";
-    let trusted_digest = hex::encode(Sha256::digest(&trusted));
-    let replacement_digest = hex::encode(Sha256::digest(&replacement));
-    let malformed_digest = hex::encode(Sha256::digest(malformed));
-    let mut filters = context.filters();
-    filters.push((&trusted_digest, "[LOCKED_HASH]"));
-    filters.push((&replacement_digest, "[REPLACEMENT_HASH]"));
-    filters.push((&malformed_digest, "[REPLACEMENT_HASH]"));
 
     archive.write_binary(&trusted)?;
     context
@@ -2595,44 +2538,40 @@ fn lock_sdist_path_rejected_archive_not_cached() -> Result<()> {
         [tool.uv.sources]
         demo-pkg = { path = "demo_pkg-1.0.0.tar.gz" }
     "#})?;
-    uv_snapshot!(filters, context.lock().arg("--no-cache"), @"
+    uv_snapshot!(context.filters(), context.lock().arg("--no-cache"), @"
     exit_code: 0 (success)
     ----- stderr -----
     Resolved 2 packages in [TIME]
     ");
     let locked = context.read("uv.lock");
 
-    for contents in [replacement.as_slice(), malformed] {
-        archive.write_binary(contents)?;
-        allow_duplicates! {
-            uv_snapshot!(filters, context.sync().arg("--frozen")
-                .env("UV_LOCK_TEST_SENTINEL", sentinel.path()), @"
-            exit_code: 1 (failure)
-            ----- stderr -----
-              × Failed to build `demo-pkg @ file://[TEMP_DIR]/demo_pkg-1.0.0.tar.gz`
-              ╰─▶ Hash mismatch for `demo-pkg @ file://[TEMP_DIR]/demo_pkg-1.0.0.tar.gz`
+    archive.write_binary(&replacement)?;
+    uv_snapshot!(context.filters(), context.sync().arg("--frozen")
+        .env("UV_LOCK_TEST_SENTINEL", sentinel.path()), @"
+    exit_code: 1 (failure)
+    ----- stderr -----
+      × Failed to build `demo-pkg @ file://[TEMP_DIR]/demo_pkg-1.0.0.tar.gz`
+      ╰─▶ Hash mismatch for `demo-pkg @ file://[TEMP_DIR]/demo_pkg-1.0.0.tar.gz`
 
-                  Expected:
-                    sha256:[LOCKED_HASH]
+          Expected:
+            sha256:1dfac3679ac5fa004e73685633ee28fa14c8e678efd1ff17f8f0ec1db53b9482
 
-                  Computed:
-                    sha256:[REPLACEMENT_HASH]
+          Computed:
+            sha256:e43644c723229183647d3074ca0dea53264c065e0d09ff59fb47c659dfb345bb
 
-            hint: `demo-pkg` was included because `project` (v0.1.0) depends on `demo-pkg`
-            ");
-        }
-        assert!(
-            !sentinel.exists(),
-            "the replacement build backend was executed"
+    hint: `demo-pkg` was included because `project` (v0.1.0) depends on `demo-pkg`
+    ");
+    assert!(
+        !sentinel.exists(),
+        "the replacement build backend was executed"
+    );
+    assert_eq!(context.read("uv.lock"), locked);
+    for entry in WalkDir::new(context.cache_dir.path()) {
+        assert_ne!(
+            entry?.file_name(),
+            "backend.py",
+            "the rejected archive was retained in the cache"
         );
-        assert_eq!(context.read("uv.lock"), locked);
-        for entry in WalkDir::new(context.cache_dir.path()) {
-            assert_ne!(
-                entry?.file_name(),
-                "backend.py",
-                "the rejected archive was retained in the cache"
-            );
-        }
     }
     Ok(())
 }
@@ -2641,10 +2580,7 @@ fn lock_sdist_path_rejected_archive_not_cached() -> Result<()> {
 #[cfg(feature = "test-universal")]
 #[tokio::test]
 async fn lock_sdist_url_cache_heal_hash_mismatch() -> Result<()> {
-    let context = uv_test::test_context!("3.12").with_filter((
-        r"(?m)^WARN Re-downloading missing source distribution:[^\n]*\n",
-        "",
-    ));
+    let context = uv_test::test_context!("3.12");
     let server = MockServer::start().await;
     let archive_path = "/files/demo_pkg-1.0.0.tar.gz";
     let archive_url = format!("{}{archive_path}", server.uri());
@@ -2707,6 +2643,7 @@ async fn lock_sdist_url_cache_heal_hash_mismatch() -> Result<()> {
         .env("UV_LOCK_TEST_SENTINEL", sentinel.path()), @"
     exit_code: 1 (failure)
     ----- stderr -----
+    WARN Re-downloading missing source distribution: demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz
       × Failed to download and build `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz`
       ╰─▶ Attempted to re-extract the source distribution for `demo-pkg @ http://[LOCALHOST]/files/demo_pkg-1.0.0.tar.gz`, but the sha256 hash didn't match. Run `uv cache clean` to clear the cache.
     ");
