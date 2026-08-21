@@ -65,9 +65,10 @@ pub(crate) async fn upgrade(
     // Collect the tools to upgrade, along with any constraints.
     let names: BTreeMap<PackageName, Vec<Requirement>> = {
         if names.is_empty() {
+            // Propagate enumeration errors instead of treating them as an empty
+            // tool set (see astral-sh/uv#21058).
             installed_tools
-                .tools()
-                .unwrap_or_default()
+                .tools()?
                 .into_iter()
                 .map(|(name, _)| (name, Vec::new()))
                 .collect()
